@@ -284,15 +284,27 @@ func (l *ipLimiter) entryFor(addr netip.Addr, create bool) *ipEntry {
 	return e
 }
 
-// remove deletes addr's entry and keeps count in step. Safe against a
-// concurrent remove of the same address: only the caller that actually
-// took the entry out counts it.
-func (l *ipLimiter) remove(addr netip.Addr) bool {
-	if _, ok := l.entries.LoadAndDelete(addr); !ok {
+// remove deletes addr's entry, if it is still e, and keeps count in
+// step. Comparing the entry means a caller that decided on e cannot
+// delete a newer entry for the same address, and of two concurrent
+// removals only the one that took the entry out counts it.
+func (l *ipLimiter) remove(addr netip.Addr, e *ipEntry) bool {
+	if !l.entries.CompareAndDelete(addr, e) {
 		return false
 	}
 	l.count.Add(-1)
 	return true
+}
+
+// lockedOutUntil returns when e's lockout ends, or the zero time if e is
+// not locked out at now.
+func (e *ipEntry) lockedOutUntil(now time.Time) time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.until.IsZero() && now.Before(e.until) {
+		return e.until
+	}
+	return time.Time{}
 }
 
 // makeRoom frees slots in a full map so a new address can be tracked.
@@ -313,64 +325,57 @@ func (l *ipLimiter) remove(addr netip.Addr) bool {
 func (l *ipLimiter) makeRoom(now time.Time) {
 	type candidate struct {
 		addr     netip.Addr
+		e        *ipEntry
 		lastSeen time.Time
-		until    time.Time // zero unless locked out
 	}
 	var (
-		keep                     []candidate
+		unlocked                 []candidate
+		soonest                  candidate // the lockout ending first
+		soonestUntil             time.Time
 		empty, active, lockedOut int
 	)
 	l.entries.Range(func(k, v any) bool {
-		e := v.(*ipEntry)
-		e.mu.Lock()
-		c := candidate{addr: k.(netip.Addr), lastSeen: e.lastSeen}
-		if !e.until.IsZero() && now.Before(e.until) {
-			c.until = e.until
+		c := candidate{addr: k.(netip.Addr), e: v.(*ipEntry)}
+		if until := c.e.lockedOutUntil(now); !until.IsZero() {
+			if soonestUntil.IsZero() || until.Before(soonestUntil) {
+				soonest, soonestUntil = c, until
+			}
+			return true
 		}
-		e.mu.Unlock()
-		if c.until.IsZero() && bucketFull(e.connect, now) && bucketFull(e.auth, now) {
-			if l.remove(c.addr) {
+		if bucketFull(c.e.connect, now) && bucketFull(c.e.auth, now) {
+			if l.remove(c.addr, c.e) {
 				empty++
 			}
 			return true
 		}
-		keep = append(keep, c)
+		c.e.mu.Lock()
+		c.lastSeen = c.e.lastSeen
+		c.e.mu.Unlock()
+		unlocked = append(unlocked, c)
 		return true
 	})
 
 	free := func() int64 { return int64(l.maxEntries) - l.count.Load() }
 	if batch := int64(max(l.evictBatch, 1)); free() < batch {
-		// Entries that are not locked out first, least recently seen
-		// first; then locked-out ones, soonest to expire first.
-		slices.SortFunc(keep, func(a, b candidate) int {
-			az, bz := a.until.IsZero(), b.until.IsZero()
-			switch {
-			case az && bz:
-				return a.lastSeen.Compare(b.lastSeen)
-			case az:
-				return -1
-			case bz:
-				return 1
-			}
-			return a.until.Compare(b.until)
+		slices.SortFunc(unlocked, func(a, b candidate) int {
+			return a.lastSeen.Compare(b.lastSeen)
 		})
-		for _, c := range keep {
+		for _, c := range unlocked {
 			if free() >= batch {
 				break
 			}
-			if c.until.IsZero() {
-				if l.remove(c.addr) {
-					active++
-				}
+			// An auth failure may have locked the address out since
+			// the walk looked at it.
+			if !c.e.lockedOutUntil(now).IsZero() {
 				continue
 			}
-			// Only locked-out entries are left. One goes, and only if
-			// there is no free slot at all.
-			if free() <= 0 && l.remove(c.addr) {
-				lockedOut++
+			if l.remove(c.addr, c.e) {
+				active++
 			}
-			break
 		}
+	}
+	if free() <= 0 && soonest.e != nil && l.remove(soonest.addr, soonest.e) {
+		lockedOut++
 	}
 
 	if l.onEvict != nil {
@@ -421,7 +426,7 @@ func (l *ipLimiter) gcOnce() {
 		inBox := !e.until.IsZero() && l.nowFunc().Before(e.until)
 		e.mu.Unlock()
 		if idle && !inBox {
-			l.remove(k.(netip.Addr))
+			l.remove(k.(netip.Addr), e)
 		}
 		return true
 	})

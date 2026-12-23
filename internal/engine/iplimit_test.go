@@ -219,14 +219,17 @@ func rangeLen(l *ipLimiter) int {
 	return n
 }
 
-// Five times the cap in distinct addresses, with the clock standing
-// still so every entry has a spent token and none is free to drop: the
-// map stays at or under the cap and no address is turned away.
+// Five times the cap in distinct addresses, arriving a microsecond
+// apart so every entry still has a spent token and none is free to
+// drop: the map stays at or under the cap, no address is turned away,
+// and the entries dropped are the least recently seen.
 func TestIPLimiter_CapHoldsAndNeverRefuses(t *testing.T) {
-	l, _ := newTestLimiter(t, 5, 30)
+	l, clk := newTestLimiter(t, 5, 30)
 	l.maxEntries, l.evictBatch = 1000, 16
 	ev := watchEvictions(l)
-	for i := 0; i < 5000; i++ {
+	const total = 5000
+	for i := 0; i < total; i++ {
+		clk.Advance(time.Microsecond)
 		if !l.allowConnect(capAddr(i)) {
 			t.Fatalf("address %d: refused on its first connect", i)
 		}
@@ -234,25 +237,22 @@ func TestIPLimiter_CapHoldsAndNeverRefuses(t *testing.T) {
 			t.Fatalf("after address %d: %d entries, cap is %d", i, got, l.maxEntries)
 		}
 	}
-	if got, real := l.len(), rangeLen(l); got != real {
-		t.Fatalf("counter says %d entries, map has %d", got, real)
+	n := l.len()
+	if real := rangeLen(l); n != real {
+		t.Fatalf("counter says %d entries, map has %d", n, real)
 	}
-	if got := l.len(); got < l.maxEntries-l.evictBatch {
-		t.Fatalf("%d entries left: evicted more than one batch (%d) under the cap %d", got, l.evictBatch, l.maxEntries)
+	if n < l.maxEntries-l.evictBatch {
+		t.Fatalf("%d entries left: evicted more than one batch (%d) under the cap %d", n, l.evictBatch, l.maxEntries)
 	}
-	if ev.get(evictActive) == 0 {
-		t.Fatalf("no active evictions reported; got %v", ev.n)
+	if ev.get(evictActive) != total-n || ev.get(evictEmpty)+ev.get(evictLockedOut) != 0 {
+		t.Fatalf("want %d active evictions and no others, got %v", total-n, ev.n)
 	}
-	if n := ev.get(evictEmpty) + ev.get(evictLockedOut); n != 0 {
-		t.Fatalf("want only active evictions, got %v", ev.n)
-	}
-	// Least recently seen goes first: the newest address is still
-	// tracked, the oldest is not.
-	if _, ok := l.entries.Load(netip.MustParseAddrPort(capAddr(4999)).Addr()); !ok {
-		t.Fatalf("newest address was evicted")
-	}
-	if _, ok := l.entries.Load(netip.MustParseAddrPort(capAddr(0)).Addr()); ok {
-		t.Fatalf("oldest address survived 4000 evictions")
+	// What is left is exactly the n most recently seen addresses.
+	for i := 0; i < total; i++ {
+		_, ok := l.entries.Load(netip.MustParseAddrPort(capAddr(i)).Addr())
+		if want := i >= total-n; ok != want {
+			t.Fatalf("address %d of %d: tracked=%v, want %v with %d entries left", i, total, ok, want, n)
+		}
 	}
 }
 
