@@ -47,6 +47,7 @@ func TestHandlerRendersExpectedSeries(t *testing.T) {
 		"pgmqtt_wills_fired_total",
 		"pgmqtt_quota_exceeded_total",
 		"pgmqtt_rate_limited_total",
+		"pgmqtt_ip_limiter_evictions_total",
 		"pgmqtt_publish_seconds_bucket",
 		"pgmqtt_publish_seconds_count",
 		"pgmqtt_publish_seconds_sum",

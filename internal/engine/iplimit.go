@@ -4,7 +4,9 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -33,6 +35,12 @@ import (
 // sweep so a long-running broker can't accumulate per-IP entries
 // indefinitely. The sweep goroutine exits on the engine context.
 //
+// The sweep alone does not bound the map: an entry lives at least gcIdle,
+// so a peer with many source addresses (any IPv6 /64) can add entries
+// far faster than they age out. The map is therefore capped at
+// maxEntries; see makeRoom for what is dropped when a new address
+// arrives at the cap. A full map never refuses a connection.
+//
 // 0 disables the limiter — both allowConnect and inPenaltyBox become
 // no-ops (true / false respectively).
 type ipLimiter struct {
@@ -40,6 +48,23 @@ type ipLimiter struct {
 	authFailuresPerMin int
 
 	entries sync.Map // map[netip.Addr]*ipEntry
+
+	// count is the number of entries in the map (sync.Map has no length).
+	// Entries are added only under insertMu, and every removal goes
+	// through remove, so count never exceeds maxEntries.
+	count    atomic.Int64
+	insertMu sync.Mutex
+
+	// maxEntries caps the map. evictBatch is how many slots makeRoom
+	// frees when it has to drop entries that still hold information.
+	// Tests lower both; production uses the constants below.
+	maxEntries int
+	evictBatch int
+
+	// onEvict, when set, is told how many entries one makeRoom call
+	// dropped of each kind (evictEmpty, evictActive, evictLockedOut).
+	// Called with insertMu held: it must not call back into the limiter.
+	onEvict func(kind string, n int)
 
 	// Configurable for tests; production uses the constants below.
 	penaltyDuration time.Duration
@@ -63,6 +88,31 @@ const (
 	defaultPenaltyDuration = 60 * time.Second
 	defaultGCIdle          = 5 * time.Minute
 	defaultGCInterval      = 1 * time.Minute
+
+	// ipLimiterMaxEntries caps the per-address map. An entry costs about
+	// 370 bytes, so a full map is about 23 MiB. The number is OpenSSH's
+	// default for PerSourcePenalties max-sources.
+	ipLimiterMaxEntries = 65536
+
+	// ipLimiterEvictBatch is how many slots one eviction pass frees. A
+	// pass walks the whole map, so freeing a single slot would let a
+	// flood of new addresses buy a full walk per connection; freeing a
+	// batch spreads one walk over that many new addresses.
+	ipLimiterEvictBatch = ipLimiterMaxEntries / 64
+)
+
+// Kinds of eviction, as reported to onEvict and used as the label values
+// of pgmqtt_ip_limiter_evictions_total.
+const (
+	// evictEmpty: both buckets were full and the address was not locked
+	// out, so a fresh entry behaves identically. Nothing is lost.
+	evictEmpty = "empty"
+	// evictActive: the entry had a partly spent bucket. The address gets
+	// a fresh budget on its next connection.
+	evictActive = "active"
+	// evictLockedOut: the address was in the penalty box and is let out
+	// early. Only happens when every entry in the map is locked out.
+	evictLockedOut = "locked_out"
 )
 
 // newIPLimiter returns a limiter with the supplied per-IP rates. When both
@@ -96,6 +146,8 @@ func newIPLimiterNoGC(connectsPerSec, authFailuresPerMin int) *ipLimiter {
 		penaltyDuration:    defaultPenaltyDuration,
 		gcIdle:             defaultGCIdle,
 		gcInterval:         defaultGCInterval,
+		maxEntries:         ipLimiterMaxEntries,
+		evictBatch:         ipLimiterEvictBatch,
 		nowFunc:            time.Now,
 	}
 }
@@ -194,8 +246,8 @@ func (l *ipLimiter) inPenaltyBox(ip string) bool {
 }
 
 // entryFor returns the per-IP entry. When create is true (hot path) it
-// allocates a fresh entry and races against other callers for the same
-// IP via LoadOrStore; when create is false (read-only paths like
+// allocates a fresh entry for a never-seen IP, making room first if the
+// map is at its cap; when create is false (read-only paths like
 // inPenaltyBox) it returns nil for never-seen IPs so the caller can
 // short-circuit.
 func (l *ipLimiter) entryFor(addr netip.Addr, create bool) *ipEntry {
@@ -205,7 +257,17 @@ func (l *ipLimiter) entryFor(addr netip.Addr, create bool) *ipEntry {
 	if !create {
 		return nil
 	}
+	// Inserts are serialised so the cap is exact: the count is checked
+	// and raised under one lock. Known addresses never get here.
+	l.insertMu.Lock()
+	defer l.insertMu.Unlock()
+	if v, ok := l.entries.Load(addr); ok {
+		return v.(*ipEntry)
+	}
 	now := l.nowFunc()
+	if l.maxEntries > 0 && l.count.Load() >= int64(l.maxEntries) {
+		l.makeRoom(now)
+	}
 	e := &ipEntry{lastSeen: now}
 	if l.connectsPerSec > 0 {
 		e.connect = rate.NewLimiter(rate.Limit(l.connectsPerSec), l.connectsPerSec)
@@ -217,8 +279,118 @@ func (l *ipLimiter) entryFor(addr netip.Addr, create bool) *ipEntry {
 		perSec := rate.Limit(float64(l.authFailuresPerMin) / 60.0)
 		e.auth = rate.NewLimiter(perSec, l.authFailuresPerMin)
 	}
-	actual, _ := l.entries.LoadOrStore(addr, e)
-	return actual.(*ipEntry)
+	l.entries.Store(addr, e)
+	l.count.Add(1)
+	return e
+}
+
+// remove deletes addr's entry and keeps count in step. Safe against a
+// concurrent remove of the same address: only the caller that actually
+// took the entry out counts it.
+func (l *ipLimiter) remove(addr netip.Addr) bool {
+	if _, ok := l.entries.LoadAndDelete(addr); !ok {
+		return false
+	}
+	l.count.Add(-1)
+	return true
+}
+
+// makeRoom frees slots in a full map so a new address can be tracked.
+// The caller holds insertMu. In order of preference it drops:
+//
+//  1. Every entry that holds no information: both buckets full and not
+//     locked out. A fresh entry for that address behaves identically,
+//     so this loses nothing. It usually frees most of the map, because
+//     a connect bucket refills within a second.
+//  2. If that freed fewer than evictBatch slots: the least recently
+//     seen entries that are not locked out, until evictBatch are free.
+//     Those addresses get a fresh budget when they come back.
+//  3. Only if the map is still full, which means every entry left is
+//     locked out: the one lockout that ends soonest.
+//
+// It always frees at least one slot, so the new address is always
+// tracked and no connection is refused because the map is full.
+func (l *ipLimiter) makeRoom(now time.Time) {
+	type candidate struct {
+		addr     netip.Addr
+		lastSeen time.Time
+		until    time.Time // zero unless locked out
+	}
+	var (
+		keep                     []candidate
+		empty, active, lockedOut int
+	)
+	l.entries.Range(func(k, v any) bool {
+		e := v.(*ipEntry)
+		e.mu.Lock()
+		c := candidate{addr: k.(netip.Addr), lastSeen: e.lastSeen}
+		if !e.until.IsZero() && now.Before(e.until) {
+			c.until = e.until
+		}
+		e.mu.Unlock()
+		if c.until.IsZero() && bucketFull(e.connect, now) && bucketFull(e.auth, now) {
+			if l.remove(c.addr) {
+				empty++
+			}
+			return true
+		}
+		keep = append(keep, c)
+		return true
+	})
+
+	free := func() int64 { return int64(l.maxEntries) - l.count.Load() }
+	if batch := int64(max(l.evictBatch, 1)); free() < batch {
+		// Entries that are not locked out first, least recently seen
+		// first; then locked-out ones, soonest to expire first.
+		slices.SortFunc(keep, func(a, b candidate) int {
+			az, bz := a.until.IsZero(), b.until.IsZero()
+			switch {
+			case az && bz:
+				return a.lastSeen.Compare(b.lastSeen)
+			case az:
+				return -1
+			case bz:
+				return 1
+			}
+			return a.until.Compare(b.until)
+		})
+		for _, c := range keep {
+			if free() >= batch {
+				break
+			}
+			if c.until.IsZero() {
+				if l.remove(c.addr) {
+					active++
+				}
+				continue
+			}
+			// Only locked-out entries are left. One goes, and only if
+			// there is no free slot at all.
+			if free() <= 0 && l.remove(c.addr) {
+				lockedOut++
+			}
+			break
+		}
+	}
+
+	if l.onEvict != nil {
+		if empty > 0 {
+			l.onEvict(evictEmpty, empty)
+		}
+		if active > 0 {
+			l.onEvict(evictActive, active)
+		}
+		if lockedOut > 0 {
+			l.onEvict(evictLockedOut, lockedOut)
+		}
+	}
+}
+
+// bucketFull reports whether b has all of its tokens at now, i.e. the
+// address has no spent budget to remember. A nil bucket (that limit is
+// disabled) counts as full.
+func bucketFull(b *rate.Limiter, now time.Time) bool {
+	return b == nil || b.TokensAt(now) >= float64(b.Burst())
 }
 
 // gcLoop reaps entries that haven't been touched in gcIdle. Cheap — one
@@ -249,23 +421,18 @@ func (l *ipLimiter) gcOnce() {
 		inBox := !e.until.IsZero() && l.nowFunc().Before(e.until)
 		e.mu.Unlock()
 		if idle && !inBox {
-			l.entries.Delete(k)
+			l.remove(k.(netip.Addr))
 		}
 		return true
 	})
 }
 
-// len returns the number of live entries. Test-only.
+// len returns the number of live entries.
 func (l *ipLimiter) len() int {
 	if l == nil {
 		return 0
 	}
-	n := 0
-	l.entries.Range(func(_, _ any) bool {
-		n++
-		return true
-	})
-	return n
+	return int(l.count.Load())
 }
 
 // parseIP extracts a normalized netip.Addr from a host:port or bare host.

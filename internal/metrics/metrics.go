@@ -71,6 +71,17 @@ type Metrics struct {
 	//                   window (default 60s).
 	ConnectDroppedTotal *prometheus.CounterVec
 
+	// IPLimiterEvictionsTotal counts entries the per-IP limiter dropped
+	// because its map was at its cap (65,536 addresses) when a new
+	// address arrived. Kinds:
+	//   * empty      — the entry held nothing (buckets full, not locked
+	//                  out). Harmless; shows only that the cap was hit.
+	//   * active     — the entry had spent budget, which the address
+	//                  gets back early.
+	//   * locked_out — a penalty-boxed address was let out early
+	//                  because every tracked address was locked out.
+	IPLimiterEvictionsTotal *prometheus.CounterVec
+
 	// SubscribesTotal / UnsubscribesTotal — symmetric to PublishesTotal,
 	// used to bound topic-churn driven load.
 	SubscribesTotal   prometheus.Counter
@@ -302,6 +313,16 @@ func New() *Metrics {
 				"socket so the client retries instead of treating a CONNACK " +
 				"reject as final.",
 		}, []string{"reason"}),
+		IPLimiterEvictionsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "pgmqtt_ip_limiter_evictions_total",
+			Help: "Entries the per-IP limiter dropped because its map was at " +
+				"its cap of 65536 addresses when a new address arrived, labelled " +
+				"by kind: empty (the entry held nothing; harmless), active (an " +
+				"address got spent connect or auth-failure budget back early) or " +
+				"locked_out (a locked-out address was let out early). Anything " +
+				"but empty means more addresses are hitting the limits at once " +
+				"than the limiter can remember.",
+		}, []string{"kind"}),
 		SubscribesTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "pgmqtt_subscribes_total",
 			Help: "Inbound MQTT SUBSCRIBE packets accepted by this Pod.",
@@ -468,6 +489,9 @@ func New() *Metrics {
 	// Without this the first loss creates the series at 1 and
 	// increase() over that window reads 0.
 	m.ListenerRestartsTotal.WithLabelValues("wait_error")
+	m.IPLimiterEvictionsTotal.WithLabelValues("empty")
+	m.IPLimiterEvictionsTotal.WithLabelValues("active")
+	m.IPLimiterEvictionsTotal.WithLabelValues("locked_out")
 
 	reg.MustRegister(
 		m.Connections,
@@ -482,6 +506,7 @@ func New() *Metrics {
 		m.PublishStageSeconds,
 		m.AuthFailuresTotal,
 		m.ConnectDroppedTotal,
+		m.IPLimiterEvictionsTotal,
 		m.SubscribesTotal,
 		m.UnsubscribesTotal,
 		m.JanitorTickSeconds,
