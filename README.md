@@ -144,9 +144,11 @@ text, so that topics of any length MQTT allows can be stored.
 
 - **During the rollout**, a Pod of the previous version fails every
   SUBSCRIBE and every retained PUBLISH with a payload, and closes that
-  connection. A retained will that an old Pod owes is not lost: it is
-  published once a new Pod has taken it over. Clients that reconnect to
-  a new Pod work. This lasts from the moment the first new Pod has
+  connection. Clients that reconnect to a new Pod work. An old Pod
+  cannot publish a retained will either. Such a will stays pending and
+  a new Pod publishes it after the old one is gone, but only if the
+  client has not reconnected first: a reconnect replaces the will, and
+  subscribers never see the one that was owed. This lasts from the moment the first new Pod has
   started until the last old Pod is gone. To avoid it, scale the
   Deployment to zero before you upgrade.
 - The migration takes an exclusive lock on both tables and rewrites
@@ -166,10 +168,19 @@ text, so that topics of any length MQTT allows can be stored.
   DELETE FROM schema_migrations WHERE version = '0023_topic_hash_keys';
   COMMIT;
   ```
-- **Logical replication** of these two tables needs the publication
-  created with `publish_generated_columns = stored` (Postgres 18): the
-  primary key, which is the replica identity, is now a generated
-  column.
+- **Logical replication.** The primary key, which is the replica
+  identity, is now a generated column, and Postgres rejects every
+  UPDATE and DELETE on a published table whose replica identity is not
+  published. If a publication covers either table, change it **before**
+  you upgrade, or the new brokers fail too (Postgres 18):
+
+  ```sql
+  ALTER PUBLICATION <name> SET (publish_generated_columns = stored);
+  ```
+
+  A publication with a column list for either table also has to list
+  the new column, which exists only after the migration. Add it
+  (`topic_hash`, `filter_hash`) before you let clients connect again.
 
 ## Development
 
