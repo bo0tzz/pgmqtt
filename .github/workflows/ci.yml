@@ -67,11 +67,13 @@ jobs:
       - name: check for dependency changes
         id: deps
         run: |
-          if git diff --quiet HEAD^1 HEAD -- go.mod go.sum; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
+          rc=0
+          git diff --quiet HEAD^1 HEAD -- go.mod go.sum || rc=$?
+          case $rc in
+            0) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit $rc ;;
+          esac
       - uses: actions/setup-go@v7
         if: steps.deps.outputs.changed == 'true'
         with:

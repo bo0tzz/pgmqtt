@@ -50,7 +50,10 @@ In CI:
   that change `go.mod` or `go.sum`, so a new advisory can't fail
   unrelated PRs. On any other PR it passes without scanning, and it
   doesn't run on main or tags. On a dependency PR a red scan still
-  gates merge.
+  gates merge. govulncheck reports only vulnerable code that is called,
+  so a code-only PR that starts calling a known-vulnerable function in an
+  unchanged dependency is not caught either; run `make validate ...
+  VULNCHECK=1` if you suspect that.
 - Publishing is part of `ci.yml` too. `docker` pushes the image on main
   and on tags, and only after `test`, `helm-lint`, conformance and smoke
   have passed. On a tag, `chart` then publishes the chart (it calls
