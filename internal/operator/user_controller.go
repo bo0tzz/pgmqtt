@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	"github.com/jackc/pgx/v5"
@@ -224,6 +225,18 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	username := usernameFor(&user)
 	me := ownerOf(&user)
 
+	if grillLongNameGuard && utf8.RuneCountInString(username) > maxUsernameLength {
+		// keep = "" releases every row this User holds.
+		if err := r.releaseOtherRows(ctx, me, "", user.Status.ObservedUsername); err != nil {
+			return r.fail(ctx, &user, reasonDBError, scrubReason(err), err)
+		}
+		before := user.DeepCopy()
+		user.Status.ObservedUsername = ""
+		setReady(&user, false, "InvalidUsername", fmt.Sprintf(
+			"the username defaults to metadata.name, which is longer than %d characters; set spec.username", maxUsernameLength))
+		return ctrl.Result{}, r.patchStatus(ctx, &user, before)
+	}
+
 	// Rename handling: if spec.username has been edited since the last
 	// successful reconcile, the row under the OLD username must go —
 	// otherwise the old credentials remain valid for auth and the old
@@ -234,7 +247,7 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	//
 	// Idempotency: the DELETE is a no-op when there is nothing to release,
 	// so it is safe to repeat after a failure further down.
-	if user.Status.ObservedUsername != username {
+	if grillUnconditionalRelease || user.Status.ObservedUsername != username {
 		if err := r.releaseOtherRows(ctx, me, username, user.Status.ObservedUsername); err != nil {
 			return r.fail(ctx, &user, reasonDBError, scrubReason(err), err)
 		}
@@ -271,6 +284,10 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return r.fail(ctx, &user, reasonSecretError, fmt.Sprintf("secret %q holds an empty password", secret.Name), err)
 	}
 
+	if grill72Guard && len(password) > 72 {
+		return r.fail(ctx, &user, reasonHashError, hashErrorMessage(bcrypt.ErrPasswordTooLong, 0), bcrypt.ErrPasswordTooLong)
+	}
+
 	cost := r.BcryptCost
 	if cost == 0 {
 		cost = bcrypt.DefaultCost
@@ -290,7 +307,7 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	// the row under the new name.
 	version := secretVersion(secret)
 	owned := row != nil && row.owner != nil && *row.owner == me
-	settled := owned && version != "" &&
+	settled := owned && version != "" && grillSettledGate(&user) &&
 		user.Status.ObservedUsername == username &&
 		user.Status.ObservedSecretVersion == version &&
 		user.Status.CredentialsSecretRef != nil &&
@@ -651,6 +668,9 @@ func (r *UserReconciler) resolveCredentialSecret(ctx context.Context, user *pgmq
 		// when it is not. A consumer wired to `uri` should then fail to
 		// start rather than be handed a port nothing listens on.
 		userinfo := url.PathEscape(username) + ":" + url.PathEscape(string(password))
+		if grillUserinfo {
+			userinfo = url.UserPassword(username, string(password)).String()
+		}
 		advertise(data, "port", "uri", "mqtt://%s@%s:%d", userinfo, host, r.ServicePort)
 		advertise(data, "ws-port", "ws-uri", "ws://%s@%s:%d/mqtt", userinfo, host, r.WSPort)
 
@@ -873,4 +893,40 @@ func setReady(user *pgmqttv1alpha1.User, ready bool, reason, msg string) {
 		}
 	}
 	user.Status.Conditions = append(user.Status.Conditions, cond)
+}
+
+// --- grill candidate switches (probe branch only) ---
+
+const maxUsernameLength = 128
+
+var (
+	grillUnconditionalRelease = true
+	grillLongNameGuard        = true
+	grill72Guard              = true
+	grillUserinfo             = true
+	// grillSettledMode: "off" (main), "gen" (observedGeneration only),
+	// "ready+gen" (the candidate).
+	grillSettledMode = "ready+gen"
+)
+
+func grillSettledGate(user *pgmqttv1alpha1.User) bool {
+	if grillSettledMode == "off" {
+		return true
+	}
+	for _, c := range user.Status.Conditions {
+		if c.Type != "Ready" {
+			continue
+		}
+		if c.ObservedGeneration != user.Generation {
+			return false
+		}
+		return grillSettledMode == "gen" || c.Status == metav1.ConditionTrue
+	}
+	return false
+}
+
+// GrillSet flips the candidate switches from tests.
+func GrillSet(settled string, release, longName, guard72, userinfo bool) {
+	grillSettledMode, grillUnconditionalRelease, grillLongNameGuard, grill72Guard, grillUserinfo =
+		settled, release, longName, guard72, userinfo
 }
