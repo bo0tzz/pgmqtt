@@ -278,6 +278,9 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 		}
 		// Last, so that an alias is only ever registered by the PUBLISH
 		// that announces it.
+		if grillPause > 0 && o.d.qos > 0 {
+			time.Sleep(grillPause)
+		}
 		c.applyTopicAlias(o.pk)
 		writeStart := time.Now()
 		err := c.write(o.pk)
@@ -288,6 +291,13 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 			// write has closed the connection. A QoS>0 row stays
 			// in flight and is resent when the session resumes.
 			c.eng.metrics.ObserveDeliveryDropped("write_error")
+			if grillB() && o.d.qos > 0 {
+				bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, uerr := c.eng.pool.Exec(bg, `UPDATE deliveries SET state=0, packet_id=NULL WHERE id=$1 AND state=1 AND packet_id=$2`, o.d.id, int(o.pk.PacketID))
+				cancel()
+				c.returnInflight()
+				c.eng.logger.Info("grill: unclaimed after failed write", "client", c.clientID, "delivery", o.d.id, "err", uerr)
+			}
 			return disposed, err
 		}
 		disposed++
@@ -358,10 +368,7 @@ func (c *Conn) claimInflight(ctx context.Context, deliveryID int64, pk *packets.
 	if err != nil {
 		return false, err
 	}
-	ct, err := c.eng.pool.Exec(ctx, `
-		UPDATE deliveries SET packet_id=$1, state=1
-		 WHERE id=$2 AND state=0
-	`, int(pid), deliveryID)
+	ct, err := c.eng.pool.Exec(ctx, claimSQL(), int(pid), deliveryID, c.clientID, c.sessionToken, grillSlowClaim)
 	dur := time.Since(start)
 	c.eng.metrics.ObserveDeliveryStage("alloc", dur)
 	c.eng.logSlowStage("delivery", "alloc", dur, "client", c.clientID, "delivery_id", deliveryID)
