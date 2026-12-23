@@ -143,16 +143,20 @@ safe. One migration is not:
 text, so that topics of any length MQTT allows can be stored.
 
 - **During the rollout**, a Pod of the previous version fails every
-  SUBSCRIBE and every retained PUBLISH with a payload, and closes that
-  connection. Clients that reconnect to a new Pod work. An old Pod
-  cannot publish a retained will either. Such a will stays pending and
-  a new Pod publishes it after the old one is gone, but only if the
-  client has not reconnected first: a reconnect replaces the will, and
-  subscribers never see the one that was owed. This lasts from the moment the first new Pod has
+  SUBSCRIBE that stores a subscription and every retained PUBLISH with
+  a payload, and closes that connection. Clients that reconnect to a
+  new Pod work. An old Pod cannot publish a retained will with a
+  payload either. Such a will stays pending and a new Pod publishes it
+  after the old one is gone, but only if the client has not reconnected
+  first: a reconnect replaces the will, and subscribers never see the
+  one that was owed. This lasts from the moment the first new Pod has
   started until the last old Pod is gone. To avoid it, scale the
   Deployment to zero before you upgrade.
 - The migration takes an exclusive lock on both tables and rewrites
-  them. That takes about as long as copying the two tables.
+  them. That takes about as long as copying the two tables, plus the
+  wait for the lock. A broker migrates before it listens, so with
+  large tables raise the chart's `probes.startup` budget (150 s by
+  default) first, or the Pod is killed and the migration starts over.
 - **Rolling back** to the previous version needs the old keys put back
   by hand, with all brokers stopped. It fails if a topic or filter
   that is too long for the old keys has been stored since; delete
@@ -181,6 +185,8 @@ text, so that topics of any length MQTT allows can be stored.
   A publication with a column list for either table also has to list
   the new column, which exists only after the migration. Add it
   (`topic_hash`, `filter_hash`) before you let clients connect again.
+  Logical replication does not carry the migration to a subscriber:
+  its tables need the new columns too, or it stops applying changes.
 
 ## Development
 
