@@ -93,6 +93,17 @@ func envOn(key string) bool {
 // test. The database is dropped on test cleanup. Migrations are applied.
 func FreshPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	pool := EmptyPool(t)
+	if err := db.Migrate(context.Background(), pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return pool
+}
+
+// EmptyPool is FreshPool without the migrations, for tests that apply
+// them themselves.
+func EmptyPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	ctx := context.Background()
 
 	s := sharedOrSkip(ctx, t)
@@ -112,9 +123,6 @@ func FreshPool(t *testing.T) *pgxpool.Pool {
 	pool, err := db.Open(ctx, url, db.Options{})
 	if err != nil {
 		t.Fatalf("open: %v", err)
-	}
-	if err := db.Migrate(ctx, pool); err != nil {
-		t.Fatalf("migrate: %v", err)
 	}
 	t.Cleanup(func() {
 		pool.Close()

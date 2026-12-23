@@ -131,6 +131,46 @@ Most knobs have sensible defaults. The ones you may want to set:
 The full list is in `internal/config/config.go`; chart values are
 documented inline in `deploy/helm/pgmqtt/values.yaml`.
 
+## Upgrading
+
+A broker applies its migrations when it starts, so a rolling upgrade
+has old and new Pods on the new schema for a while. Usually that is
+safe. One migration is not:
+
+**`0023_topic_hash_keys`** (the first release after 0.3.0) keys
+`subscriptions` and `retained` on a SHA-256 of the filter or topic
+(`filter_hash`, `topic_hash`, stored generated columns) instead of its
+text, so that topics of any length MQTT allows can be stored.
+
+- **During the rollout**, a Pod of the previous version fails every
+  SUBSCRIBE and every retained PUBLISH with a payload, and closes that
+  connection. A retained will that an old Pod owes is not lost: it is
+  published once a new Pod has taken it over. Clients that reconnect to
+  a new Pod work. This lasts from the moment the first new Pod has
+  started until the last old Pod is gone. To avoid it, scale the
+  Deployment to zero before you upgrade.
+- The migration takes an exclusive lock on both tables and rewrites
+  them. That takes about as long as copying the two tables.
+- **Rolling back** to the previous version needs the old keys put back
+  by hand, with all brokers stopped. It fails if a topic or filter
+  that is too long for the old keys has been stored since; delete
+  those rows first.
+
+  ```sql
+  BEGIN;
+  ALTER TABLE retained DROP CONSTRAINT retained_pkey, DROP COLUMN topic_hash,
+      ADD PRIMARY KEY (topic);
+  ALTER TABLE subscriptions DROP CONSTRAINT subscriptions_pkey, DROP COLUMN filter_hash,
+      ADD PRIMARY KEY (client_id, topic_filter);
+  DROP FUNCTION mqtt_topic_hash(text);
+  DELETE FROM schema_migrations WHERE version = '0023_topic_hash_keys';
+  COMMIT;
+  ```
+- **Logical replication** of these two tables needs the publication
+  created with `publish_generated_columns = stored` (Postgres 18): the
+  primary key, which is the replica identity, is now a generated
+  column.
+
 ## Development
 
 ```bash

@@ -26,6 +26,12 @@ const migrateLockKey int64 = 0x70676d717474_0001
 // recorded in `schema_migrations`. Safe to call concurrently from multiple Pods —
 // callers serialise on a session-scoped Postgres advisory lock.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	return migrateTo(ctx, pool, "")
+}
+
+// migrateTo applies the unapplied migrations up to and including version
+// last, or all of them when last is empty.
+func migrateTo(ctx context.Context, pool *pgxpool.Pool, last string) error {
 	pooled, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire migrate conn: %w", err)
@@ -62,6 +68,9 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 
 	for _, f := range files {
+		if last != "" && f.version > last {
+			break
+		}
 		var exists bool
 		if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)`, f.version).Scan(&exists); err != nil {
 			return fmt.Errorf("check %s: %w", f.version, err)
