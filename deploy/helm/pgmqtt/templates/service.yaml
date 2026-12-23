@@ -47,7 +47,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
-    app.kubernetes.io/component: metrics
+    app.kubernetes.io/component: broker
     pgmqtt.io/scrape-job: {{ include "pgmqtt.fullname" . }}
 spec:
   type: ClusterIP

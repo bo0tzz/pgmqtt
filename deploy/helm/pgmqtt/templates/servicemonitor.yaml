@@ -17,7 +17,7 @@ spec:
   selector:
     matchLabels:
       {{- include "pgmqtt.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: metrics
+      app.kubernetes.io/component: broker
   jobLabel: pgmqtt.io/scrape-job
   endpoints:
     - port: metrics
