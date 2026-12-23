@@ -103,12 +103,13 @@ func (c *Conn) handleSubscribe(ctx context.Context, pk *packets.Packet) error {
 			INSERT INTO subscriptions
 			    (client_id, topic_filter, qos, no_local, retain_as_published, retain_handling, subscription_id)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
-			ON CONFLICT (client_id, topic_filter) DO UPDATE SET
+			ON CONFLICT (client_id, filter_hash) DO UPDATE SET
 			    qos=EXCLUDED.qos,
 			    no_local=EXCLUDED.no_local,
 			    retain_as_published=EXCLUDED.retain_as_published,
 			    retain_handling=EXCLUDED.retain_handling,
 			    subscription_id=EXCLUDED.subscription_id
+			WHERE subscriptions.topic_filter = EXCLUDED.topic_filter
 			RETURNING (xmax = 0) AS new_row
 		`, c.clientID, filter, f.Qos, f.NoLocal, f.RetainAsPublished, f.RetainHandling, nullInt(opts.SubscriptionID)).Scan(&subWasNew); err != nil {
 			return err

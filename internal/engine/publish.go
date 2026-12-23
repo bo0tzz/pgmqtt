@@ -357,19 +357,20 @@ func (e *Engine) publishTx(ctx context.Context, tx pgx.Tx, p publishCore) (publi
 	if p.Retain {
 		startRetain := time.Now()
 		if len(p.Payload) == 0 {
-			if _, err := tx.Exec(ctx, `DELETE FROM retained WHERE topic=$1`, p.Topic); err != nil {
+			if _, err := tx.Exec(ctx, `DELETE FROM retained WHERE topic_hash=mqtt_topic_hash($1) AND topic=$1`, p.Topic); err != nil {
 				return res, err
 			}
 		} else {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO retained (topic, payload, qos, properties, expires_at, updated_at)
 				VALUES ($1, $2, $3, $4, mqtt_retained_expires_at($4::jsonb), now())
-				ON CONFLICT (topic) DO UPDATE SET
+				ON CONFLICT (topic_hash) DO UPDATE SET
 					payload=EXCLUDED.payload,
 					qos=EXCLUDED.qos,
 					properties=EXCLUDED.properties,
 					expires_at=EXCLUDED.expires_at,
 					updated_at=now()
+				WHERE retained.topic = EXCLUDED.topic
 			`, p.Topic, p.Payload, p.QoS, jsonOrNil(p.Properties)); err != nil {
 				return res, err
 			}
