@@ -130,16 +130,17 @@ func startBrokerConfig(t *testing.T, pool *pgxpool.Pool, url string, configure f
 		close(done)
 	}()
 
+	// Serve binds the WebSocket listener after the TCP one.
+	bound := func() bool {
+		return eng.TCPAddr() != nil && (cfg.WSAddr == "" || eng.WSAddr() != nil)
+	}
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if eng.TCPAddr() != nil {
-			break
-		}
+	for time.Now().Before(deadline) && !bound() {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if eng.TCPAddr() == nil {
+	if !bound() {
 		cancel()
-		t.Fatal("engine never bound TCP")
+		t.Fatal("engine never bound its listeners")
 	}
 	return eng, brokerID, eng.TCPAddr().String(), cancel, done
 }
