@@ -329,6 +329,14 @@ func (e *Engine) publishCore(ctx context.Context, p publishCore) (publishResult,
 func (e *Engine) publishTx(ctx context.Context, tx pgx.Tx, p publishCore) (publishResult, error) {
 	var res publishResult
 
+	// A nil payload goes to Postgres as NULL, and messages.payload is
+	// NOT NULL. A will with an empty payload arrives here nil: CONNECT
+	// stores it as NULL, and so did every broker before this check, so
+	// rows read back from sessions.will_payload can be nil for good.
+	if p.Payload == nil {
+		p.Payload = []byte{}
+	}
+
 	if p.QoS2DedupKey != nil {
 		startQ2 := time.Now()
 		ct, err := tx.Exec(ctx, `
