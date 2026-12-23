@@ -593,10 +593,7 @@ func (j *Janitor) expireSessions(ctx context.Context) error {
 		return tx.Commit(ctx)
 	}
 
-	if _, err := tx.Exec(ctx, `DELETE FROM deliveries WHERE client_id = ANY($1)`, ids); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE client_id = ANY($1)`, ids); err != nil {
+	if err := engine.DeleteSessions(ctx, tx, ids); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {

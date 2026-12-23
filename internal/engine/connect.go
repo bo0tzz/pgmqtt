@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mochi-mqtt/server/v2/packets"
 
 	mqttwire "github.com/bo0tzz/pgmqtt/internal/mqtt"
@@ -493,9 +495,17 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 	var existed bool
 	var existingBroker *uuid.UUID
 	var existingToken *uuid.UUID
-	err = tx.QueryRow(ctx,
-		`SELECT broker_id, session_token FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
-		Scan(&existingBroker, &existingToken)
+	// expired and will_due are the janitor's tests (expireSessions,
+	// fireDueWill, repairSessions) on the clock that wrote the times, so
+	// CONNECT and the janitor agree whichever reaches the row first.
+	var connected, expired, willDue, hasWill bool
+	err = tx.QueryRow(ctx, `
+		SELECT broker_id, session_token, connected,
+		       COALESCE(session_expires_at <= now(), false) OR COALESCE(expiry_interval = 0, false),
+		       COALESCE(will_fire_at <= now(), true),
+		       will_topic IS NOT NULL
+		  FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
+		Scan(&existingBroker, &existingToken, &connected, &expired, &willDue, &hasWill)
 	switch err {
 	case nil:
 		existed = true
@@ -509,6 +519,32 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 		existed = false
 	default:
 		return uuid.Nil, uuid.Nil, false, err
+	}
+
+	// A connected row is not judged: AttestOwnedSessions restores
+	// ownership after a wrong reap and leaves the timers, so they can be
+	// stale while the client is live.
+	away := existed && !connected
+	ended := away && expired
+	var owedWill *rowWill
+	if away && hasWill && (willDue || expired) {
+		// [MQTT-3.1.2-8]. Published before the row is rewritten and
+		// before CONNACK, so that it precedes whatever the new
+		// connection publishes: a retained "offline" must not land on
+		// top of the client's next "online".
+		owedWill, err = c.publishOwedWill(ctx, tx)
+		if err != nil {
+			return uuid.Nil, uuid.Nil, false, err
+		}
+	}
+	if ended {
+		// [MQTT-4.1.0-2]: the session is over, whether or not a janitor
+		// has swept it yet.
+		if err := DeleteSessions(ctx, tx, []string{c.clientID}); err != nil {
+			return uuid.Nil, uuid.Nil, false, err
+		}
+		existed = false
+		prevBroker, prevToken = uuid.Nil, uuid.Nil
 	}
 
 	expiry := defaultExpiryFor(pk)
@@ -567,8 +603,93 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 		return uuid.Nil, uuid.Nil, false, err
 	}
 	c.sessionToken = newToken
+	if owedWill != nil {
+		c.eng.afterRowWillPublished(ctx, *owedWill)
+	}
+	if ended && c.eng.metrics != nil {
+		c.eng.metrics.SessionsExpired.Inc()
+	}
 	return prevBroker, prevToken, !existed, nil
 }
+
+// owedWillTimeout is well under connectTimeout: a will that cannot be
+// published may cost the reconnecting client this long, not its CONNECT.
+const owedWillTimeout = 3 * time.Second
+
+// publishOwedWill publishes the will that the row holds from a connection
+// that is over, in a savepoint. If the publish fails the will is dropped
+// and (nil, nil) returned: a client whose old will cannot be published
+// must still be able to connect. An error means tx is no longer usable.
+func (c *Conn) publishOwedWill(ctx context.Context, tx pgx.Tx) (*rowWill, error) {
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	limited := &deadlineTx{Tx: sp, deadline: time.Now().Add(owedWillTimeout)}
+	will, err := c.eng.publishRowWill(ctx, limited, c.clientID)
+	if err == nil {
+		_, err = sp.Exec(ctx, `SET LOCAL statement_timeout TO DEFAULT`)
+	}
+	if err != nil {
+		// Rolling back to the savepoint also undoes its SET LOCAL.
+		if rerr := sp.Rollback(ctx); rerr != nil {
+			return nil, errors.Join(err, rerr)
+		}
+		c.eng.logger.Error("will owed by the previous connection could not be published; dropped",
+			"client", c.clientID, "err", err)
+		if c.eng.metrics != nil {
+			c.eng.metrics.WillsDroppedAtConnectTotal.Inc()
+		}
+		return nil, nil
+	}
+	if err := sp.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &will, nil
+}
+
+// deadlineTx gives all statements run through it one shared deadline,
+// enforced by Postgres: each gets what is left as its statement_timeout.
+// Cancelling a context instead would close the connection, and with it
+// the transaction around the savepoint.
+type deadlineTx struct {
+	pgx.Tx
+	deadline time.Time
+}
+
+func (d *deadlineTx) limit(ctx context.Context) error {
+	left := time.Until(d.deadline).Milliseconds()
+	if left <= 0 {
+		return context.DeadlineExceeded
+	}
+	_, err := d.Tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`, strconv.FormatInt(left, 10))
+	return err
+}
+
+func (d *deadlineTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if err := d.limit(ctx); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	return d.Tx.Exec(ctx, sql, args...)
+}
+
+func (d *deadlineTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if err := d.limit(ctx); err != nil {
+		return nil, err
+	}
+	return d.Tx.Query(ctx, sql, args...)
+}
+
+func (d *deadlineTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if err := d.limit(ctx); err != nil {
+		return errRow{err}
+	}
+	return d.Tx.QueryRow(ctx, sql, args...)
+}
+
+type errRow struct{ err error }
+
+func (r errRow) Scan(...any) error { return r.err }
 
 func defaultExpiryFor(pk *packets.Packet) *int32 {
 	if pk.ProtocolVersion == mqttwire.ProtocolMQTT5 {

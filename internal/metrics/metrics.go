@@ -122,6 +122,11 @@ type Metrics struct {
 	// surfaces the test-harness InProcessNotifier failure mode.
 	WillsNotifyFailedTotal prometheus.Counter
 
+	// WillsDroppedAtConnectTotal counts wills that were due when their
+	// client reconnected and could not be published. Such a will is
+	// dropped so that the client can connect.
+	WillsDroppedAtConnectTotal prometheus.Counter
+
 	// RetainedDispatchFailedTotal counts retained-message dispatch
 	// failures during SUBSCRIBE that arrived after SUBACK was already
 	// sent. Operator-visible since the client cannot otherwise
@@ -138,8 +143,8 @@ type Metrics struct {
 	// The audit's outbound-side counterpart to PublishStageSeconds.
 	DeliveryStageSeconds *prometheus.HistogramVec
 
-	// WillFireLatenessSeconds — how late the janitor fired a delayed
-	// will, measured as (now - will_fire_at) at fire time. A bounded
+	// WillFireLatenessSeconds — how late a delayed will was published
+	// (now - will_fire_at), by the janitor or by its client's next CONNECT. A bounded
 	// histogram so an operator can SLO "delayed wills fire within N s
 	// of scheduled."
 	WillFireLatenessSeconds prometheus.Histogram
@@ -359,6 +364,10 @@ func New() *Metrics {
 			Name: "pgmqtt_wills_notify_failed_total",
 			Help: "Will-publish post-commit Notifier-hook failures (production no-op; surfaces in test rigs).",
 		}),
+		WillsDroppedAtConnectTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "pgmqtt_wills_dropped_at_connect_total",
+			Help: "Wills that were due when their client reconnected, could not be published within the CONNECT, and were dropped.",
+		}),
 		RetainedDispatchFailedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "pgmqtt_retained_dispatch_failed_total",
 			Help: "Per-filter retained-message dispatch failures during SUBSCRIBE handling, post-SUBACK.",
@@ -374,7 +383,7 @@ func New() *Metrics {
 		}, []string{"stage"}),
 		WillFireLatenessSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name: "pgmqtt_will_fire_lateness_seconds",
-			Help: "How late the janitor fired a delayed will (now - will_fire_at). " +
+			Help: "How late a delayed will was published (now - will_fire_at), by the janitor or by its client's next CONNECT. " +
 				"SLO: delayed wills should fire within ~1 s of their scheduled time at default tick interval.",
 			Buckets: []float64{.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 300},
 		}),
@@ -494,6 +503,7 @@ func New() *Metrics {
 		m.JanitorSweptRowsTotal,
 		m.NotifyQueueUsageRatio,
 		m.WillsNotifyFailedTotal,
+		m.WillsDroppedAtConnectTotal,
 		m.RetainedDispatchFailedTotal,
 		m.DeliveryStageSeconds,
 		m.WillFireLatenessSeconds,

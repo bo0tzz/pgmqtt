@@ -394,29 +394,20 @@ func (e *Engine) fireDueWill(ctx context.Context, clientID string) (bool, error)
 	// SKIP LOCKED: another janitor has this one. NOT connected: a client
 	// that came back owns the row again, and its will_* are the new
 	// connection's.
-	var (
-		w      willMessage
-		qos    int16
-		retain bool
-		fireAt time.Time
-	)
+	var one int
 	err = tx.QueryRow(ctx, `
-		SELECT will_topic, will_payload, will_qos, will_retain, will_properties, will_fire_at
-		  FROM sessions
+		SELECT 1 FROM sessions
 		 WHERE client_id=$1 AND will_fire_at <= now() AND will_topic IS NOT NULL AND NOT connected
 		   FOR UPDATE SKIP LOCKED
-	`, clientID).Scan(&w.Topic, &w.Payload, &qos, &retain, &w.Props, &fireAt)
+	`, clientID).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	w.QoS, w.Retain = byte(qos), retain
 
-	res, err := e.publishTx(ctx, tx, publishCore{
-		Topic: w.Topic, Payload: w.Payload, QoS: w.QoS, Retain: w.Retain, Properties: w.Props,
-	})
+	will, err := e.publishRowWill(ctx, tx, clientID)
 	if err != nil {
 		return false, err
 	}
@@ -431,9 +422,61 @@ func (e *Engine) fireDueWill(ctx context.Context, clientID string) (bool, error)
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
-	e.afterWillPublished(ctx, res)
-	if e.metrics != nil {
-		e.metrics.WillFireLatenessSeconds.Observe(max(time.Since(fireAt).Seconds(), 0))
-	}
+	e.afterRowWillPublished(ctx, will)
 	return true, nil
+}
+
+// rowWill is a will published from a session row, for the caller to
+// report once its transaction has committed.
+type rowWill struct {
+	res publishResult
+	// fireAt is nil when the row had a will and no time for it.
+	fireAt *time.Time
+}
+
+// publishRowWill publishes the will that clientID's row holds. The caller
+// holds the row's lock and knows the row has a will. The will is read
+// here and not by the caller's locking read: its payload can be megabytes,
+// and most readers of a row find no will to publish.
+func (e *Engine) publishRowWill(ctx context.Context, tx pgx.Tx, clientID string) (rowWill, error) {
+	var (
+		w      willMessage
+		qos    *int16
+		retain *bool
+		will   rowWill
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT will_topic, will_payload, will_qos, will_retain, will_properties, will_fire_at
+		  FROM sessions WHERE client_id=$1
+	`, clientID).Scan(&w.Topic, &w.Payload, &qos, &retain, &w.Props, &will.fireAt)
+	if err != nil {
+		return rowWill{}, err
+	}
+	if qos != nil {
+		w.QoS = byte(*qos)
+	}
+	w.Retain = retain != nil && *retain
+	will.res, err = e.publishTx(ctx, tx, publishCore{
+		Topic: w.Topic, Payload: w.Payload, QoS: w.QoS, Retain: w.Retain, Properties: w.Props,
+	})
+	return will, err
+}
+
+func (e *Engine) afterRowWillPublished(ctx context.Context, will rowWill) {
+	e.afterWillPublished(ctx, will.res)
+	if e.metrics != nil && will.fireAt != nil {
+		e.metrics.WillFireLatenessSeconds.Observe(max(time.Since(*will.fireAt).Seconds(), 0))
+	}
+}
+
+// DeleteSessions deletes sessions that have ended, with everything they
+// own. The caller holds the rows' locks.
+func DeleteSessions(ctx context.Context, tx pgx.Tx, clientIDs []string) error {
+	// deliveries does not cascade from sessions (migration 0006);
+	// subscriptions and inbound_qos2 do.
+	if _, err := tx.Exec(ctx, `DELETE FROM deliveries WHERE client_id = ANY($1)`, clientIDs); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM sessions WHERE client_id = ANY($1)`, clientIDs)
+	return err
 }
