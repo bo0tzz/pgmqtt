@@ -3,7 +3,6 @@ package engine_test
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -328,78 +327,131 @@ func TestOwedWillThatCannotBePublishedDoesNotBlockConnect(t *testing.T) {
 	}
 }
 
+// slowWills makes publishing to slow/... take long enough that whoever
+// locked a session row to publish its will still holds it when the test
+// sends in a second party.
+func slowWills(t *testing.T, mh *enginetest.MultiHarness) {
+	t.Helper()
+	exec(t, mh, `CREATE FUNCTION slow() RETURNS trigger AS $$
+		BEGIN IF NEW.topic LIKE 'slow/%' THEN PERFORM pg_sleep(0.5); END IF; RETURN NEW; END
+		$$ LANGUAGE plpgsql`)
+	exec(t, mh, `CREATE TRIGGER slow BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION slow()`)
+}
+
+func waitInSlowPublish(t *testing.T, mh *enginetest.MultiHarness) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if countRows(t, mh, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event = 'PgSleep'`) > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("nobody started publishing the slow will")
+}
+
 // TestConnectAndJanitorPublishDueWillOnce races a reconnect against the
-// delayed-will job on the same row. Whoever wins, the will goes out once.
+// delayed-will job on the same row, in both lock orders, for a session
+// that is alive and for one that has expired.
 func TestConnectAndJanitorPublishDueWillOnce(t *testing.T) {
 	t.Parallel()
 	mh := enginetest.NewMultiHarness(t, 2, nil)
-	// Publishing these wills takes 150 ms, so whoever locks the row first
-	// is still holding it when the other arrives. CONNECT needs some 80 ms
-	// before it reaches the row (dial, bcrypt); the head start decides who
-	// is first.
-	exec(t, mh, `CREATE FUNCTION slow() RETURNS trigger AS $$
-		BEGIN IF NEW.topic LIKE 'race/will/%' AND NEW.topic NOT LIKE '%/next' THEN PERFORM pg_sleep(0.15); END IF; RETURN NEW; END
-		$$ LANGUAGE plpgsql`)
-	exec(t, mh, `CREATE TRIGGER slow BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION slow()`)
-	const rounds = 24
-	byConnect := 0
-	for i := 0; i < rounds; i++ {
-		id := fmt.Sprintf("race-%d", i)
-		topic := "race/will/" + id
-		c := mh.Pods[0].Connect(t, id, withExpiry(3600), withWill(topic, 60))
-		c.Kill()
-		waitAway(t, mh, id)
-		// Odd rounds: the session is expired as well, so expiry and will race too.
-		if i%2 == 1 {
-			exec(t, mh, `UPDATE sessions SET session_expires_at = now(), will_fire_at = now() WHERE client_id=$1`, id)
-		} else {
-			exec(t, mh, `UPDATE sessions SET will_fire_at = now() WHERE client_id=$1`, id)
-		}
+	slowWills(t, mh)
+	round := 0
+	for _, expired := range []bool{false, true} {
+		for _, connectFirst := range []bool{false, true} {
+			round++
+			id := fmt.Sprintf("race-%d", round)
+			topic := "slow/" + id
+			c := mh.Pods[0].Connect(t, id, withExpiry(3600), withWill(topic, 60))
+			c.Kill()
+			waitAway(t, mh, id)
+			if expired {
+				exec(t, mh, `UPDATE sessions SET session_expires_at = now(), will_fire_at = now() WHERE client_id=$1`, id)
+			} else {
+				exec(t, mh, `UPDATE sessions SET will_fire_at = now() WHERE client_id=$1`, id)
+			}
 
-		var wg sync.WaitGroup
-		fired := make([]int, 2)
-		start := make(chan struct{})
-		for p := range mh.Pods {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				// 0, 60, 120, 180, 240 ms after the CONNECT starts.
-				time.Sleep(time.Duration(i%5) * 60 * time.Millisecond)
-				n, err := mh.Pods[p].Engine.FireDueWills(context.Background())
+			connect := func() *enginetest.TestClient {
+				return mh.Pods[1].Connect(t, id, withExpiry(3600), withWill("next/"+id, 60))
+			}
+			fire := func() int {
+				n, err := mh.Pods[0].Engine.FireDueWills(context.Background())
 				if err != nil {
 					t.Errorf("FireDueWills: %v", err)
 				}
-				fired[p] = n
-			}()
+				return n
+			}
+			var (
+				c2    *enginetest.TestClient
+				fired int
+				done  = make(chan struct{})
+			)
+			if connectFirst {
+				go func() { defer close(done); c2 = connect() }()
+				waitInSlowPublish(t, mh)
+				fired = fire()
+			} else {
+				go func() { defer close(done); fired = fire() }()
+				waitInSlowPublish(t, mh)
+				c2 = connect()
+			}
+			<-done
+
+			name := fmt.Sprintf("expired=%v connectFirst=%v", expired, connectFirst)
+			if want := map[bool]int{true: 0, false: 1}[connectFirst]; fired != want {
+				t.Errorf("%s: will job published %d wills, want %d", name, fired, want)
+			}
+			if n := published(t, mh, topic); n != 1 {
+				t.Errorf("%s: will published %d times", name, n)
+			}
+			if c2.SessionPresent == expired {
+				t.Errorf("%s: Session Present %v", name, c2.SessionPresent)
+			}
+			var next string
+			if err := mh.Pool.QueryRow(context.Background(),
+				`SELECT will_topic FROM sessions WHERE client_id=$1`, id).Scan(&next); err != nil || next != "next/"+id {
+				t.Errorf("%s: row's will %q, %v", name, next, err)
+			}
+			c2.Close()
 		}
-		var c2 *enginetest.TestClient
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			c2 = mh.Pods[1].Connect(t, id, withExpiry(3600), withWill(topic+"/next", 60))
-		}()
-		close(start)
-		wg.Wait()
-		if n := published(t, mh, topic); n != 1 {
-			t.Errorf("round %d: will published %d times (janitors fired %v)", i, n, fired)
-		}
-		if fired[0]+fired[1] == 0 {
-			byConnect++
-		}
-		if c2.SessionPresent == (i%2 == 1) {
-			t.Errorf("round %d: Session Present %v", i, c2.SessionPresent)
-		}
-		// The new connection's own will is untouched by the old one's fate.
-		var next string
-		if err := mh.Pool.QueryRow(context.Background(),
-			`SELECT will_topic FROM sessions WHERE client_id=$1`, id).Scan(&next); err != nil || next != topic+"/next" {
-			t.Errorf("round %d: row's will %q, %v", i, next, err)
-		}
-		c2.Close()
 	}
-	t.Logf("will published by CONNECT in %d of %d rounds, by the will job in the rest", byConnect, rounds)
+}
+
+// TestOverlappingConnectsOntoExpiredSession: a second CONNECT waits for
+// the row while the first ends the expired session on it. Both get in.
+func TestOverlappingConnectsOntoExpiredSession(t *testing.T) {
+	t.Parallel()
+	mh := enginetest.NewMultiHarness(t, 2, nil)
+	slowWills(t, mh)
+	c := mh.Pods[0].Connect(t, "ov", withExpiry(3600), withWill("slow/ov", 60))
+	c.Subscribe(t, "ov/#", 1)
+	c.Kill()
+	waitAway(t, mh, "ov")
+	exec(t, mh, `UPDATE sessions SET session_expires_at = now(), will_fire_at = now() WHERE client_id='ov'`)
+
+	var first *enginetest.TestClient
+	done := make(chan struct{})
+	go func() { defer close(done); first = mh.Pods[0].Connect(t, "ov", withExpiry(3600)) }()
+	waitInSlowPublish(t, mh)
+	second := mh.Pods[1].Connect(t, "ov", withExpiry(3600))
+	defer second.Close()
+	<-done
+	defer first.Close()
+
+	if first.SessionPresent {
+		t.Errorf("first CONNECT resumed the expired session")
+	}
+	if n := published(t, mh, "slow/ov"); n != 1 {
+		t.Errorf("will published %d times", n)
+	}
+	if n := countRows(t, mh, `SELECT count(*) FROM subscriptions WHERE client_id='ov'`); n != 0 {
+		t.Errorf("%d subscriptions of the expired session survived", n)
+	}
+	if s := snapshotSession(t, mh, "ov"); !s.exists || !s.connected {
+		t.Errorf("row after both connects: %+v", s)
+	}
 }
 
 // TestConnectDoesNotResumeSessionThatEndedWithItsConnection: a disconnected

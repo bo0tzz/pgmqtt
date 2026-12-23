@@ -281,21 +281,7 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 	}
 	defer tx.Rollback(ctx)
 	if c.cleanStart {
-		if _, err := tx.Exec(ctx, `DELETE FROM subscriptions WHERE client_id=$1`, c.clientID); err != nil {
-			return c.dropConnectOnInfraError("session cleanup", err)
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM deliveries WHERE client_id=$1`, c.clientID); err != nil {
-			return c.dropConnectOnInfraError("session cleanup", err)
-		}
-		// inbound_qos2 has FK ON DELETE CASCADE on (client_id) → sessions, but
-		// takeOwnership above re-uses the existing sessions row instead of
-		// dropping it. Without this explicit DELETE, a fresh QoS-2 PUBLISH
-		// from the new session that happens to reuse a packet_id from the
-		// prior incarnation would hit ON CONFLICT DO NOTHING in publishCore
-		// and be silently swallowed (the broker re-emits PUBREC but doesn't
-		// fan out). Drop the stale tombstones to make cleanStart actually
-		// clean.
-		if _, err := tx.Exec(ctx, `DELETE FROM inbound_qos2 WHERE client_id=$1`, c.clientID); err != nil {
+		if err := deleteSessionState(ctx, tx, c.clientID); err != nil {
 			return c.dropConnectOnInfraError("session cleanup", err)
 		}
 	}
@@ -539,12 +525,13 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 	}
 	if ended {
 		// [MQTT-4.1.0-2]: the session is over, whether or not a janitor
-		// has swept it yet.
-		if err := DeleteSessions(ctx, tx, []string{c.clientID}); err != nil {
+		// has swept it yet. Its row is kept and rewritten below: another
+		// CONNECT for this client may be waiting for the row's lock, and
+		// one that waited for a row that was then deleted would see no
+		// row at all, not the one inserted in its place.
+		if err := deleteSessionState(ctx, tx, c.clientID); err != nil {
 			return uuid.Nil, uuid.Nil, false, err
 		}
-		existed = false
-		prevBroker, prevToken = uuid.Nil, uuid.Nil
 	}
 
 	expiry := defaultExpiryFor(pk)
@@ -609,7 +596,25 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 	if ended && c.eng.metrics != nil {
 		c.eng.metrics.SessionsExpired.Inc()
 	}
-	return prevBroker, prevToken, !existed, nil
+	return prevBroker, prevToken, !existed || ended, nil
+}
+
+// deleteSessionState deletes what a session owns and keeps its row, for a
+// new session that starts on the same row.
+func deleteSessionState(ctx context.Context, tx pgx.Tx, clientID string) error {
+	// inbound_qos2 too: a stale row there would swallow a QoS 2 PUBLISH of
+	// the new session that reuses the packet id (ON CONFLICT DO NOTHING in
+	// publishTx).
+	for _, q := range []string{
+		`DELETE FROM subscriptions WHERE client_id=$1`,
+		`DELETE FROM deliveries WHERE client_id=$1`,
+		`DELETE FROM inbound_qos2 WHERE client_id=$1`,
+	} {
+		if _, err := tx.Exec(ctx, q, clientID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // owedWillTimeout is well under connectTimeout: a will that cannot be

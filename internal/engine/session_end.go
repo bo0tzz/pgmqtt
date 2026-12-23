@@ -468,15 +468,3 @@ func (e *Engine) afterRowWillPublished(ctx context.Context, will rowWill) {
 		e.metrics.WillFireLatenessSeconds.Observe(max(time.Since(*will.fireAt).Seconds(), 0))
 	}
 }
-
-// DeleteSessions deletes sessions that have ended, with everything they
-// own. The caller holds the rows' locks.
-func DeleteSessions(ctx context.Context, tx pgx.Tx, clientIDs []string) error {
-	// deliveries does not cascade from sessions (migration 0006);
-	// subscriptions and inbound_qos2 do.
-	if _, err := tx.Exec(ctx, `DELETE FROM deliveries WHERE client_id = ANY($1)`, clientIDs); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `DELETE FROM sessions WHERE client_id = ANY($1)`, clientIDs)
-	return err
-}
