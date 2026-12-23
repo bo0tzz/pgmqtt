@@ -185,8 +185,8 @@ text, so that topics of any length MQTT allows can be stored.
   A publication with a column list for either table also has to list
   the new column, which exists only after the migration. Add it
   (`topic_hash`, `filter_hash`) before you let clients connect again.
-  Logical replication does not carry the migration to a subscriber:
-  its tables need the new columns too, or it stops applying changes.
+  Logical replication does not carry the migration to a subscriber;
+  keeping its tables compatible with the new stream is up to you.
 
 ## Development
 
