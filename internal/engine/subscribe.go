@@ -257,7 +257,7 @@ func (c *Conn) dispatchRetainedForFilter(ctx context.Context, filter string, opt
 			// Queued like any other QoS>0 delivery, so that it goes out
 			// under the client's Receive Maximum and is resent if the
 			// connection drops first. The sender picks it up below.
-			if err := c.queueRetained(ctx, r.topic, r.payload, effectiveQoS, r.props); err != nil {
+			if err := c.queueRetained(ctx, r.topic, r.payload, effectiveQoS, r.props, r.expiresAt); err != nil {
 				return err
 			}
 			queued = true
@@ -281,7 +281,7 @@ func (c *Conn) dispatchRetainedForFilter(ctx context.Context, filter string, opt
 // queueRetained queues one retained message for this client alone: a
 // messages row of its own and a deliveries row marked retained, so the
 // PUBLISH carries RETAIN=1 [MQTT-3.3.1-8].
-func (c *Conn) queueRetained(ctx context.Context, topic string, payload []byte, qos byte, props []byte) error {
+func (c *Conn) queueRetained(ctx context.Context, topic string, payload []byte, qos byte, props []byte, expiresAt *time.Time) error {
 	tx, err := c.eng.beginTxTimed(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
@@ -289,9 +289,9 @@ func (c *Conn) queueRetained(ctx context.Context, topic string, payload []byte, 
 	defer tx.Rollback(ctx)
 	var msgID int64
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO messages(topic, payload, qos, retain, properties)
-		VALUES ($1, $2, $3, true, $4) RETURNING id
-	`, topic, payload, qos, jsonOrNil(props)).Scan(&msgID); err != nil {
+		INSERT INTO messages(topic, payload, qos, retain, properties, expires_at)
+		VALUES ($1, $2, $3, true, $4, $5) RETURNING id
+	`, topic, payload, qos, jsonOrNil(props), expiresAt).Scan(&msgID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
