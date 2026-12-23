@@ -10,9 +10,10 @@
 -- declared IMMUTABLE although convert_to is only STABLE (a conversion can
 -- in principle be redefined); to UTF8 from a UTF8 database it is a copy.
 CREATE OR REPLACE FUNCTION mqtt_topic_hash(t TEXT)
-RETURNS BYTEA LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
-    SELECT sha256(convert_to(t, 'UTF8'))
-$$;
+RETURNS BYTEA LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+BEGIN
+    RETURN sha256(convert_to(t, 'UTF8'));
+END$$;
 
 -- Same order as a retained publish takes its locks (retained, then
 -- subscriptions), so the migration cannot deadlock with one.
