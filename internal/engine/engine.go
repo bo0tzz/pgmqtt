@@ -82,6 +82,11 @@ type Engine struct {
 
 	metrics *metrics.Metrics
 
+	// beforeClaim, when set, runs in a sender just before it claims a
+	// QoS>0 delivery, with the client id. Tests set it (before Serve) to
+	// widen the window between a sender picking a row and claiming it.
+	beforeClaim func(clientID string)
+
 	// iplimit meters CONNECT rate + auth-failures per source IP to
 	// mitigate bcrypt-CPU DoS. Always non-nil; the limiter internally
 	// short-circuits when both knobs are 0. Lifecycle is bound to the
