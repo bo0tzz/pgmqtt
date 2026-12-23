@@ -217,22 +217,24 @@ can't be recalled.
 
 ### Janitor tick interval changes break paho
 
-`PGMQTT_JANITOR_INTERVAL_MS` controls how often the janitor sweeps. Two
-Paho v5 tests assume the default is 1 s:
-
-- `test_session_expiry` reconnects about 2 s after a session's expiry
-  and expects the session to be gone.
-- `test_will_delay` accepts a will up to 2 s after its delay.
+`PGMQTT_JANITOR_INTERVAL_MS` controls how often the janitor sweeps. One
+Paho v5 test assumes the default is 1 s: `test_will_delay` accepts a
+will up to 2 s after its delay, and a delayed will is published by the
+janitor unless its client reconnects first.
 
 Bumping the default tick to 5 s landed once and was reverted within the
-same session. With a 5 s tick both tests fail on every run (6 of 6 on
-2026-11-18).
+same session. With a 5 s tick `test_will_delay` fails.
+
+`test_session_expiry` reconnects about 2 s after a session's expiry and
+expects the session to be gone. It failed with a 5 s tick too, until
+CONNECT began to judge the row it finds (`takeOwnership`): an expired
+session is no longer resumed, whether or not a janitor has swept it.
 
 Keep the default at 1 s. Operators who want longer intervals set the
 env explicitly.
 
-Both are hard tests, so a longer default turns tier 2 and the CI
-conformance job red.
+`test_will_delay` is a hard test, so a longer default turns tier 2 and
+the CI conformance job red.
 
 ### Paho conformance: the known-flaky list
 
