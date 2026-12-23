@@ -77,3 +77,7 @@ second leader while old and new Pods overlap.
 {{- define "pgmqtt.leaderElectionID" -}}
 {{- printf "%s-operator" (regexReplaceAll "[^a-z0-9]+$" (include "pgmqtt.fullname" . | trunc 54) "") -}}
 {{- end -}}
+
+{{- define "pgmqtt.metricsServiceName" -}}
+{{- printf "%s-metrics" (regexReplaceAll "[^a-z0-9]+$" (include "pgmqtt.fullname" . | trunc 55) "") -}}
+{{- end -}}

@@ -38,9 +38,25 @@ spec:
       targetPort: mqtt-ws
       protocol: TCP
     {{- end }}
-    {{- if .Values.metrics.enabled }}
+{{- if .Values.metrics.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pgmqtt.metricsServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pgmqtt.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+    pgmqtt.io/scrape-job: {{ include "pgmqtt.fullname" . }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "pgmqtt.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+  ports:
     - name: metrics
       port: {{ .Values.metrics.port }}
       targetPort: metrics
       protocol: TCP
-    {{- end }}
+{{- end }}
