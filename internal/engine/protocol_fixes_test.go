@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -69,6 +70,175 @@ func TestConnectAcceptsPresentButEmptyFields(t *testing.T) {
 	if pk == nil || pk.FixedHeader.Type != packets.Connack || pk.ReasonCode != 0x86 {
 		t.Errorf("empty password: want CONNACK 0x86 (bad credentials), got %+v", pk)
 	}
+}
+
+// TestEmptyWillPayloadIsPublished: a will with a zero-length payload is
+// legal, and with the retain flag it is how a client clears its retained
+// status when it drops. The payload reached Postgres as NULL, every
+// attempt to publish it failed on messages.payload NOT NULL, and the
+// session stayed as it was: will unpublished, row still claiming a
+// connection. Rows written before the fix hold will_payload NULL and
+// must publish too.
+func TestEmptyWillPayloadIsPublished(t *testing.T) {
+	t.Parallel()
+	mh := enginetest.NewMultiHarness(t, 1, nil)
+	pod := mh.Pods[0]
+	ctx := context.Background()
+
+	watcher := pod.Connect(t, "empty-will-watcher")
+	defer watcher.Close()
+	watcher.Subscribe(t, "ew/#", 1)
+	setter := pod.Connect(t, "empty-will-setter")
+	defer setter.Close()
+
+	// retainStatus leaves a retained "online" on topic, as the client
+	// whose will is under test would have published it.
+	retainStatus := func(t *testing.T, topic string) {
+		t.Helper()
+		setter.Publish(t, topic, []byte("online"), 1, true)
+		if pk := watcher.Read(t, 5*time.Second); pk.TopicName != topic || string(pk.Payload) != "online" {
+			t.Fatalf("watcher: want the retained status on %s, got %s %q", topic, pk.TopicName, pk.Payload)
+		}
+	}
+	// expectEmptyWill: the will reaches a subscriber with a zero-length
+	// payload, and a retained one removes the retained message.
+	expectEmptyWill := func(t *testing.T, topic string, retained bool) {
+		t.Helper()
+		pk := watcher.TryRead(5 * time.Second)
+		if pk == nil {
+			t.Fatalf("will on %s was not delivered", topic)
+		}
+		if pk.FixedHeader.Type != packets.Publish || pk.TopicName != topic || len(pk.Payload) != 0 {
+			t.Fatalf("will on %s: got type=%d topic=%s payload=%q, want a PUBLISH with an empty payload",
+				topic, pk.FixedHeader.Type, pk.TopicName, pk.Payload)
+		}
+		n := countRows(t, mh, `SELECT count(*) FROM retained WHERE topic=$1`, topic)
+		if retained && n != 0 {
+			t.Errorf("retained empty will on %s did not clear the retained message", topic)
+		}
+		if !retained && n != 1 {
+			t.Errorf("non-retained will on %s changed the retained message (rows=%d)", topic, n)
+		}
+	}
+	waitDisconnected := func(t *testing.T, clientID string) sessionSnapshot {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			s := snapshotSession(t, mh, clientID)
+			if s.exists && !s.connected && s.brokerID == nil {
+				return s
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("session %s still claims a connection: %+v", clientID, s)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	// persistent keeps the session row after the connection, so the
+	// test can read what became of it.
+	persistent := func(version byte) func(*packets.Packet) {
+		return func(p *packets.Packet) {
+			p.ProtocolVersion = version
+			p.Connect.Clean = false
+			if version == 5 {
+				p.Properties.SessionExpiryInterval = 3600
+				p.Properties.SessionExpiryIntervalFlag = true
+			}
+		}
+	}
+	emptyWill := func(topic string, retain bool) func(*packets.Packet) {
+		return func(p *packets.Packet) {
+			p.Connect.WillFlag = true
+			p.Connect.WillTopic = topic
+			p.Connect.WillPayload = nil
+			p.Connect.WillQos = 1
+			p.Connect.WillRetain = retain
+		}
+	}
+
+	for _, version := range []byte{4, 5} {
+		for _, retain := range []bool{true, false} {
+			name := fmt.Sprintf("dropped-v%d-retain-%t", version, retain)
+			t.Run(name, func(t *testing.T) {
+				topic := "ew/" + name
+				retainStatus(t, topic)
+				c := pod.Connect(t, name, persistent(version), emptyWill(topic, retain))
+				c.Kill()
+				expectEmptyWill(t, topic, retain)
+				if s := waitDisconnected(t, name); s.willTopic != nil {
+					t.Errorf("will still on the session after it was published: %+v", s)
+				}
+			})
+		}
+
+		// What a broker without the fix left behind when the client
+		// dropped: the row still names the broker, the will is still
+		// there, and its payload is NULL.
+		name := fmt.Sprintf("orphan-v%d", version)
+		t.Run(name, func(t *testing.T) {
+			topic := "ew/" + name
+			retainStatus(t, topic)
+			if _, err := mh.Pool.Exec(ctx, `
+				INSERT INTO sessions(client_id, broker_id, connected, protocol_version, clean_start,
+				    expiry_interval, will_topic, will_payload, will_qos, will_retain, last_seen)
+				VALUES ($1, $2, true, $3, false, 3600, $4, NULL, 1, true, now() - interval '1 hour')
+			`, name, pod.BrokerID, int16(version), topic); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			if err := pod.Engine.EndOrphanedSessionsForTest(ctx); err != nil {
+				t.Fatalf("sweep: %v", err)
+			}
+			expectEmptyWill(t, topic, true)
+			if s := waitDisconnected(t, name); s.willTopic != nil {
+				t.Errorf("will still on the session after it was published: %+v", s)
+			}
+		})
+	}
+
+	// Will Delay Interval is v5 only.
+	t.Run("delayed", func(t *testing.T) {
+		topic := "ew/delayed"
+		retainStatus(t, topic)
+		c := pod.Connect(t, "delayed", persistent(5), emptyWill(topic, true),
+			func(p *packets.Packet) { p.Connect.WillProperties.WillDelayInterval = 60 })
+		c.Kill()
+		if s := waitDisconnected(t, "delayed"); s.willTopic == nil || s.fireIn == nil {
+			t.Fatalf("delayed will not scheduled: %+v", s)
+		}
+		if _, err := mh.Pool.Exec(ctx,
+			`UPDATE sessions SET will_fire_at = now() - interval '1 second' WHERE client_id='delayed'`); err != nil {
+			t.Fatalf("make the will due: %v", err)
+		}
+		if fired, err := pod.Engine.FireDueWills(ctx); err != nil || fired != 1 {
+			t.Fatalf("FireDueWills: fired=%d err=%v, want 1", fired, err)
+		}
+		expectEmptyWill(t, topic, true)
+		if s := snapshotSession(t, mh, "delayed"); s.willTopic != nil || s.fireIn != nil {
+			t.Errorf("will still on the session after it was published: %+v", s)
+		}
+	})
+
+	// A delayed will a broker without the fix scheduled, and then
+	// failed to publish on every tick.
+	t.Run("delayed-seeded", func(t *testing.T) {
+		topic := "ew/delayed-seeded"
+		retainStatus(t, topic)
+		if _, err := mh.Pool.Exec(ctx, `
+			INSERT INTO sessions(client_id, connected, protocol_version, clean_start, expiry_interval,
+			    will_topic, will_payload, will_qos, will_retain, will_delay, will_fire_at)
+			VALUES ('delayed-seeded', false, 5, false, 3600, $1, NULL, 1, true, 1,
+			        now() - interval '1 hour')
+		`, topic); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		if fired, err := pod.Engine.FireDueWills(ctx); err != nil || fired != 1 {
+			t.Fatalf("FireDueWills: fired=%d err=%v, want 1", fired, err)
+		}
+		expectEmptyWill(t, topic, true)
+		if s := snapshotSession(t, mh, "delayed-seeded"); s.willTopic != nil || s.fireIn != nil {
+			t.Errorf("will still on the session after it was published: %+v", s)
+		}
+	})
 }
 
 // TestMaxPacketSizeZeroMeansNoServerCap: PGMQTT_MAX_PACKET_SIZE=0 is
