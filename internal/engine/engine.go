@@ -94,9 +94,12 @@ type Engine struct {
 	iplimit       *ipLimiter
 	iplimitCancel context.CancelFunc
 
-	connsMu     sync.RWMutex
-	conns       map[string]*Conn // client_id -> *Conn
-	openConns   atomic.Int64     // accepted-but-not-yet-closed sockets, regardless of CONNECT state
+	acceptedMu sync.Mutex
+	accepted   map[*Conn]struct{}
+
+	connsMu   sync.RWMutex
+	conns     map[string]*Conn // client_id -> *Conn
+	openConns atomic.Int64     // accepted-but-not-yet-closed sockets, regardless of CONNECT state
 
 	// Runtime-tunable knobs. Stored as atomics so test setters don't race
 	// with the accept loop / dispatch path. Populated from cfg in New().
@@ -137,16 +140,17 @@ type Engine struct {
 // publishes know who they are.
 func New(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) (*Engine, error) {
 	e := &Engine{
-		cfg:            cfg,
-		pool:           pool,
-		logger:         logger,
-		conns:          make(map[string]*Conn),
-		shutdown:       make(chan struct{}),
-		dispatchWake:   make(chan struct{}, 1),
+		cfg:                 cfg,
+		pool:                pool,
+		logger:              logger,
+		conns:               make(map[string]*Conn),
+		accepted:            make(map[*Conn]struct{}),
+		shutdown:            make(chan struct{}),
+		dispatchWake:        make(chan struct{}, 1),
 		KeepAliveMultiplier: 1.5,
-		notify:         &localNotifier{},
-		takeover:       noopTakeover{},
-		quota:          noopQuota{},
+		notify:              &localNotifier{},
+		takeover:            noopTakeover{},
+		quota:               noopQuota{},
 	}
 	connectsPerSec := 0
 	authFailuresPerMin := 0
@@ -460,10 +464,58 @@ func (e *Engine) acceptTCP(ctx context.Context, ln net.Listener) {
 		go func() {
 			defer e.wg.Done()
 			defer e.releaseConn()
-			c := newConn(e, nc)
-			c.run(ctx)
+			e.serveConn(ctx, nc)
 		}()
 	}
+}
+
+// serveConn runs one accepted connection to its end.
+func (e *Engine) serveConn(ctx context.Context, nc net.Conn) {
+	c := newConn(e, nc)
+	e.acceptedMu.Lock()
+	e.accepted[c] = struct{}{}
+	e.acceptedMu.Unlock()
+	defer func() {
+		e.acceptedMu.Lock()
+		delete(e.accepted, c)
+		e.acceptedMu.Unlock()
+	}()
+	select {
+	case <-e.shutdown:
+		c.gracefulClose()
+	default:
+	}
+	c.run(ctx)
+}
+
+type capListener struct {
+	net.Listener
+	e *Engine
+}
+
+func (l *capListener) Accept() (net.Conn, error) {
+	for {
+		nc, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if !l.e.tryReserveConn() {
+			l.e.rejectConnAtCap(nc)
+			continue
+		}
+		return &reservedConn{Conn: nc, e: l.e}, nil
+	}
+}
+
+type reservedConn struct {
+	net.Conn
+	e    *Engine
+	once sync.Once
+}
+
+func (c *reservedConn) Close() error {
+	c.once.Do(c.e.releaseConn)
+	return c.Conn.Close()
 }
 
 func (e *Engine) serveWS(ctx context.Context, ln net.Listener) {
@@ -521,23 +573,18 @@ func (e *Engine) serveWS(ctx context.Context, ln net.Listener) {
 		// is authenticated.
 		ws.SetReadLimit(int64(mqttwire.PreConnectMaxPacketSize) + wsFrameAllowance)
 		nc := &wsConnAdapter{ws: ws}
-		if !e.tryReserveConn() {
-			e.logger.Warn("max connections reached; rejecting WS", "remote", r.RemoteAddr)
-			e.rejectConnAtCap(nc)
-			return
-		}
 		e.wg.Add(1)
 		go func() {
 			defer e.wg.Done()
-			defer e.releaseConn()
-			c := newConn(e, nc)
-			c.run(ctx)
+			e.serveConn(ctx, nc)
 		}()
 	}
 	mux.HandleFunc("/", handler)
 	mux.HandleFunc("/mqtt", handler)
 	// Same bound as a TCP client gets to produce its CONNECT.
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: connectTimeout}
+	srv.SetKeepAlivesEnabled(false)
+	ln = &capListener{Listener: ln, e: e}
 	e.listenersMu.Lock()
 	e.wsServer = srv
 	e.listenersMu.Unlock()
@@ -561,20 +608,18 @@ func (e *Engine) shutdownGracefully() {
 			_ = tcpLn.Close()
 		}
 		if wsSrv != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = wsSrv.Shutdown(ctx)
+			_ = wsSrv.Close()
 		} else if wsLn != nil {
 			_ = wsLn.Close()
 		}
 
 		// Snapshot connections, instruct each to drain.
-		e.connsMu.RLock()
-		conns := make([]*Conn, 0, len(e.conns))
-		for _, c := range e.conns {
+		e.acceptedMu.Lock()
+		conns := make([]*Conn, 0, len(e.accepted))
+		for c := range e.accepted {
 			conns = append(conns, c)
 		}
-		e.connsMu.RUnlock()
+		e.acceptedMu.Unlock()
 		// Closing a conn makes its goroutine record the end of its
 		// session (Conn.finish), which Serve waits for. There is no bulk
 		// "detach everything" afterwards: a session whose end could not

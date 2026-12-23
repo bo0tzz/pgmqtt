@@ -491,36 +491,37 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 	defer tx.Rollback(ctx)
 
 	var existed bool
-	var existingBroker *uuid.UUID
-	var existingToken *uuid.UUID
-	err = tx.QueryRow(ctx,
-		`SELECT broker_id, session_token FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
-		Scan(&existingBroker, &existingToken)
-	switch err {
-	case nil:
-		existed = true
-		if existingBroker != nil {
-			prevBroker = *existingBroker
-		}
-		if existingToken != nil {
-			prevToken = *existingToken
-		}
-	case pgx.ErrNoRows:
-		existed = false
-	default:
-		return uuid.Nil, uuid.Nil, false, err
-	}
-
+	var newToken uuid.UUID
 	expiry := defaultExpiryFor(pk)
-
 	var willPayload []byte
 	if c.willTopic != "" {
 		willPayload = c.willPayload
 	}
+	for attempt := 0; ; attempt++ {
+		existed = false
+		prevBroker, prevToken = uuid.Nil, uuid.Nil
+		var existingBroker *uuid.UUID
+		var existingToken *uuid.UUID
+		err = tx.QueryRow(ctx,
+			`SELECT broker_id, session_token FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
+			Scan(&existingBroker, &existingToken)
+		switch err {
+		case nil:
+			existed = true
+			if existingBroker != nil {
+				prevBroker = *existingBroker
+			}
+			if existingToken != nil {
+				prevToken = *existingToken
+			}
+		case pgx.ErrNoRows:
+			existed = false
+		default:
+			return uuid.Nil, uuid.Nil, false, err
+		}
 
-	var newToken uuid.UUID
-	if existed {
-		err = tx.QueryRow(ctx, `
+		if existed {
+			err = tx.QueryRow(ctx, `
 			UPDATE sessions SET
 				broker_id=$2,
 				connected=true,
@@ -540,25 +541,31 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 			WHERE client_id=$1
 			RETURNING session_token
 		`,
-			c.clientID, self, c.protocol, c.cleanStart, expiry,
-			nullStr(c.willTopic), willPayload, nullByte(c.willQoS, c.willTopic != ""),
-			nullBool(c.willRetain, c.willTopic != ""), willDelaySeconds(pk),
-			nullJSON(c.willProps),
-		).Scan(&newToken)
-	} else {
-		err = tx.QueryRow(ctx, `
+				c.clientID, self, c.protocol, c.cleanStart, expiry,
+				nullStr(c.willTopic), willPayload, nullByte(c.willQoS, c.willTopic != ""),
+				nullBool(c.willRetain, c.willTopic != ""), willDelaySeconds(pk),
+				nullJSON(c.willProps),
+			).Scan(&newToken)
+		} else {
+			err = tx.QueryRow(ctx, `
 			INSERT INTO sessions
 			    (client_id, broker_id, connected, protocol_version, clean_start, expiry_interval,
 			     will_topic, will_payload, will_qos, will_retain, will_delay, will_properties,
 			     session_token)
 			VALUES ($1, $2, true, $3, $4, $5, $6, $7, $8, $9, $10, $11, gen_random_uuid())
+			ON CONFLICT (client_id) DO NOTHING
 			RETURNING session_token
 		`,
-			c.clientID, self, c.protocol, c.cleanStart, expiry,
-			nullStr(c.willTopic), willPayload, nullByte(c.willQoS, c.willTopic != ""),
-			nullBool(c.willRetain, c.willTopic != ""), willDelaySeconds(pk),
-			nullJSON(c.willProps),
-		).Scan(&newToken)
+				c.clientID, self, c.protocol, c.cleanStart, expiry,
+				nullStr(c.willTopic), willPayload, nullByte(c.willQoS, c.willTopic != ""),
+				nullBool(c.willRetain, c.willTopic != ""), willDelaySeconds(pk),
+				nullJSON(c.willProps),
+			).Scan(&newToken)
+		}
+		if errors.Is(err, pgx.ErrNoRows) && !existed && attempt < 5 {
+			continue
+		}
+		break
 	}
 	if err != nil {
 		return uuid.Nil, uuid.Nil, false, err
