@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"time"
+
+	"github.com/mochi-mqtt/server/v2/packets"
 )
 
 // EndOrphanedSessionsForTest runs one pass of the orphaned-session sweep.
@@ -17,4 +19,31 @@ func SetWriteTimeoutForTest(d time.Duration) (restore func()) {
 	prev := writeTimeout
 	writeTimeout = d
 	return func() { writeTimeout = prev }
+}
+
+// ErrNotOwner is what a fenced statement reports for a connection whose
+// session token is no longer on the sessions row.
+var ErrNotOwner = errNotOwner
+
+// SetBeforeClaimForTest installs a hook that every sender on this engine
+// runs just before it claims a QoS>0 delivery. Call it before Serve.
+func (e *Engine) SetBeforeClaimForTest(hook func(clientID string)) { e.beforeClaim = hook }
+
+// ClaimInflightForTest claims one queued delivery as the sender would.
+func (c *Conn) ClaimInflightForTest(ctx context.Context, deliveryID int64) (bool, error) {
+	return c.claimInflight(ctx, deliveryID, &packets.Packet{})
+}
+
+// DeleteQueuedForTest deletes queued deliveries as the sender would.
+func (c *Conn) DeleteQueuedForTest(ctx context.Context, ids []int64) ([]int64, error) {
+	return c.deleteQueued(ctx, ids)
+}
+
+// DrainBatchForTest runs one sender batch.
+func (c *Conn) DrainBatchForTest(ctx context.Context) (int, error) { return c.drainBatch(ctx) }
+
+// IsClosedForTest reports whether the connection has been shut down, and
+// whether as superseded by a takeover.
+func (c *Conn) IsClosedForTest() (closed, takenOver bool) {
+	return c.closing.Load(), c.takenOver.Load()
 }

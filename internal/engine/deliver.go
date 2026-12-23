@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -207,11 +208,12 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 		drop    []int64
 		qos0IDs []int64
 	)
+	var dropReasons []string
 	for _, d := range batch {
 		pk, reason := c.buildPublish(d, true)
 		if pk == nil {
 			drop = append(drop, d.id)
-			c.eng.metrics.ObserveDeliveryDropped(reason)
+			dropReasons = append(dropReasons, reason)
 			continue
 		}
 		send = append(send, outgoing{d, pk})
@@ -221,27 +223,25 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 	}
 	disposed := 0
 	if len(drop) > 0 {
-		if _, err := c.eng.pool.Exec(ctx,
-			`DELETE FROM deliveries WHERE id = ANY($1) AND state = 0`, drop); err != nil {
-			return 0, err
+		// "Oversized" is judged by this connection's Maximum Packet Size,
+		// which a connection that took the session over need not share.
+		if _, err := c.deleteQueued(ctx, drop); err != nil {
+			return 0, c.superseded(err)
+		}
+		for _, reason := range dropReasons {
+			c.eng.metrics.ObserveDeliveryDropped(reason)
 		}
 		disposed += len(drop)
 	}
 
 	// QoS 0 is at most once: the row is deleted before the write, in one
 	// statement for the whole batch. A row this DELETE does not return
-	// was taken by another connection for the same client (a takeover in
-	// progress) and is not ours to send.
+	// was no longer queued and is not ours to send.
 	claimed := make(map[int64]bool, len(qos0IDs))
 	if len(qos0IDs) > 0 {
-		rows, err := c.eng.pool.Query(ctx,
-			`DELETE FROM deliveries WHERE id = ANY($1) AND state = 0 RETURNING id`, qos0IDs)
+		ids, err := c.deleteQueued(ctx, qos0IDs)
 		if err != nil {
-			return disposed, err
-		}
-		ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-		if err != nil {
-			return disposed, err
+			return disposed, c.superseded(err)
 		}
 		for _, id := range ids {
 			claimed[id] = true
@@ -264,7 +264,7 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 			ok, err := c.claimInflight(ctx, o.d.id, o.pk)
 			if err != nil {
 				c.returnInflight()
-				return disposed, err
+				return disposed, c.superseded(err)
 			}
 			if !ok {
 				c.returnInflight()
@@ -349,30 +349,122 @@ func (c *Conn) buildPublish(d queuedDelivery, dropExpired bool) (*packets.Packet
 	return pk, ""
 }
 
+// errNotOwner means the sessions row does not carry this connection's
+// session token: a newer connection for the same client has taken the
+// session over, or the takeover that made this connection the owner
+// never reached the database. Such a connection must not touch the
+// session's deliveries.
+var errNotOwner = errors.New("connection does not own its session")
+
+// The statements with which a sender disposes of a queued delivery. Each
+// is fenced by `own`, which yields a row only while the sessions row
+// carries this connection's token, and reports whether it did apart from
+// what the statement then changed.
+//
+// The row lock is what makes it a fence. takeOwnership starts with
+// SELECT ... FOR UPDATE on the same row, so either the statement commits
+// before the takeover gets the row, and the new connection's
+// resumeInflight sees what it did; or it waits for the takeover,
+// re-reads the row, finds another token and does nothing. A token check
+// without the lock reads the row as of the statement's start, so a
+// takeover that commits while the statement runs slips past it. The old
+// connection then puts a row in flight after the new one has looked for
+// those, and nobody ever sends it (#58).
+//
+// FOR SHARE rather than FOR KEY SHARE: it also holds against a plain
+// UPDATE of the token, not only against takeOwnership's FOR UPDATE.
+const (
+	claimInflightSQL = `
+		WITH own AS MATERIALIZED (
+			SELECT 1 FROM sessions
+			 WHERE client_id = $3 AND session_token = $4
+			   FOR SHARE
+		), upd AS (
+			UPDATE deliveries SET packet_id = $1, state = 1
+			 WHERE id = $2 AND state = 0 AND EXISTS (SELECT 1 FROM own)
+			RETURNING 1
+		)
+		SELECT EXISTS (SELECT 1 FROM own), EXISTS (SELECT 1 FROM upd)`
+
+	deleteQueuedSQL = `
+		WITH own AS MATERIALIZED (
+			SELECT 1 FROM sessions
+			 WHERE client_id = $2 AND session_token = $3
+			   FOR SHARE
+		), del AS (
+			DELETE FROM deliveries
+			 WHERE id = ANY($1) AND state = 0 AND EXISTS (SELECT 1 FROM own)
+			RETURNING id
+		)
+		SELECT EXISTS (SELECT 1 FROM own), ARRAY(SELECT id FROM del)`
+)
+
 // claimInflight gives a queued QoS>0 delivery a packet id and marks it in
-// flight. False means the row was no longer queued: another connection
-// for the same client got to it first.
+// flight. False means the row was no longer queued. errNotOwner means
+// this connection has lost the session, and nothing was claimed.
 func (c *Conn) claimInflight(ctx context.Context, deliveryID int64, pk *packets.Packet) (bool, error) {
 	start := time.Now()
 	pid, err := c.AllocPacketID(ctx)
 	if err != nil {
 		return false, err
 	}
-	ct, err := c.eng.pool.Exec(ctx, `
-		UPDATE deliveries SET packet_id=$1, state=1
-		 WHERE id=$2 AND state=0
-	`, int(pid), deliveryID)
+	if hook := c.eng.beforeClaim; hook != nil {
+		hook(c.clientID)
+	}
+	var owner, claimed bool
+	err = c.eng.pool.QueryRow(ctx, claimInflightSQL,
+		int(pid), deliveryID, c.clientID, c.sessionToken).Scan(&owner, &claimed)
 	dur := time.Since(start)
 	c.eng.metrics.ObserveDeliveryStage("alloc", dur)
 	c.eng.logSlowStage("delivery", "alloc", dur, "client", c.clientID, "delivery_id", deliveryID)
 	if err != nil {
 		return false, err
 	}
-	if ct.RowsAffected() == 0 {
+	if !owner {
+		return false, errNotOwner
+	}
+	if !claimed {
 		return false, nil
 	}
 	pk.PacketID = pid
 	return true, nil
+}
+
+// deleteQueued deletes those of the given deliveries that are still
+// queued and returns their ids. drainBatch uses it for QoS 0 rows it is
+// about to write and for rows that cannot be sent at all. errNotOwner
+// means this connection has lost the session, and nothing was deleted.
+func (c *Conn) deleteQueued(ctx context.Context, ids []int64) ([]int64, error) {
+	var (
+		owner   bool
+		deleted []int64
+	)
+	err := c.eng.pool.QueryRow(ctx, deleteQueuedSQL,
+		ids, c.clientID, c.sessionToken).Scan(&owner, &deleted)
+	if err != nil {
+		return nil, err
+	}
+	if !owner {
+		return nil, errNotOwner
+	}
+	return deleted, nil
+}
+
+// superseded is how drainBatch passes on the error of a fenced statement.
+// On errNotOwner it closes the connection the way a takeover does (no
+// will, no DISCONNECT, the session row left alone) and reports no error:
+// the sender stops because the connection is closed. The connection
+// cannot tell a takeover whose notification has not arrived yet from a
+// session row it never got, and a bare close is what every client
+// answers by reconnecting. Left open, it would stay connected and never
+// be sent a QoS>0 message again.
+func (c *Conn) superseded(err error) error {
+	if !errors.Is(err, errNotOwner) {
+		return err
+	}
+	c.eng.logger.Info("closing a connection that no longer owns its session", "client", c.clientID)
+	c.ShutdownForTakeover()
+	return nil
 }
 
 // applyTopicAlias swaps the topic name for an alias when the client
