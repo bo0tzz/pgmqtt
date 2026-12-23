@@ -13,6 +13,10 @@ import (
 // read limit for it.
 const wsFrameAllowance = 64
 
+// errWSNonBinaryFrame is the read error for a WebSocket data frame that
+// is not binary.
+var errWSNonBinaryFrame = errors.New("websocket: non-binary data frame")
+
 // wsConnAdapter presents a gorilla websocket as a net.Conn so the same MQTT
 // codec can be used over WebSocket. MQTT-over-WebSocket frames each MQTT
 // packet (or any chunk) as a binary WebSocket frame; we concatenate frame
@@ -50,8 +54,12 @@ func (w *wsConnAdapter) Read(p []byte) (int, error) {
 			return 0, w.readErr
 		}
 		if mt != websocket.BinaryMessage {
-			// MQTT-over-WS only uses binary frames; ignore others.
-			continue
+			// [MQTT-6.0.0-1]: control packets come in binary frames,
+			// and any other data frame closes the connection. Only
+			// text frames get here: gorilla handles ping, pong and
+			// close itself.
+			w.readErr = errWSNonBinaryFrame
+			return 0, w.readErr
 		}
 		w.readBuf = data
 		w.readPos = 0

@@ -121,6 +121,61 @@ func TestWebSocketPreConnectFrameLimit(t *testing.T) {
 	}
 }
 
+// wsExpectClosed reads until the broker closes the connection, and fails
+// if it sends anything first or leaves the connection open.
+func wsExpectClosed(t *testing.T, ws *websocket.Conn, when string) {
+	t.Helper()
+	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, data, err := ws.ReadMessage()
+	if err == nil {
+		t.Fatalf("%s: broker sent %d bytes instead of closing", when, len(data))
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("%s: connection still open", when)
+	}
+}
+
+// TestWebSocketTextFrameClosesConnection: [MQTT-6.0.0-1] says a data
+// frame that is not binary closes the network connection. The broker
+// skipped text frames and read on.
+func TestWebSocketTextFrameClosesConnection(t *testing.T) {
+	t.Parallel()
+	h := wsHarness(t)
+
+	dial := func() *websocket.Conn {
+		ws, _, err := dialWS(t, h, "")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { ws.Close() })
+		return ws
+	}
+
+	// Before CONNECT: closed, with no CONNACK.
+	pre := dial()
+	if err := pre.WriteMessage(websocket.TextMessage, []byte("hello")); err != nil {
+		t.Fatalf("write text frame: %v", err)
+	}
+	wsExpectClosed(t, pre, "text frame before CONNECT")
+
+	// After CONNECT.
+	post := dial()
+	wsConnect(t, post, "ws-text-post")
+	if err := post.WriteMessage(websocket.TextMessage, []byte("hello")); err != nil {
+		t.Fatalf("write text frame: %v", err)
+	}
+	wsExpectClosed(t, post, "text frame after CONNECT")
+
+	// A client that sends only binary frames is not affected, whatever
+	// the other connections did.
+	ok := dial()
+	wsConnect(t, ok, "ws-text-ok")
+	wsSend(t, ok, &packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pingreq}})
+	if pk, err := wsRead(ok, 3*time.Second); err != nil || pk.FixedHeader.Type != packets.Pingresp {
+		t.Fatalf("PINGREQ over binary frames: %+v %v", pk, err)
+	}
+}
+
 // TestWebSocketOriginAllowList: the allow-list is there to stop a
 // browser being used against the broker from another site. Only browsers
 // send Origin, so a client that sends none is not what it is for, and was
