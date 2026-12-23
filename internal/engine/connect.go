@@ -306,7 +306,7 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 		return c.dropConnectOnInfraError("session cleanup", err)
 	}
 
-	sessionPresent := !c.cleanStart && !newSession
+	sessionPresent := !c.cleanStart && !newSession && !c.priorEnded
 
 	cack := &packets.Packet{
 		FixedHeader:    packets.FixedHeader{Type: packets.Connack},
@@ -483,6 +483,12 @@ func authReasonLabel(reason byte) string {
 // since been re-taken-over back). Token is stored on Conn.sessionToken
 // for finish to read later.
 func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroker uuid.UUID, prevToken uuid.UUID, newSession bool, err error) {
+	var owedWill *publishResult
+	defer func() {
+		if err == nil && owedWill != nil {
+			c.eng.afterWillPublished(ctx, *owedWill)
+		}
+	}()
 	self := c.eng.BrokerID()
 	tx, err := c.eng.beginTxTimed(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -493,9 +499,21 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 	var existed bool
 	var existingBroker *uuid.UUID
 	var existingToken *uuid.UUID
-	err = tx.QueryRow(ctx,
-		`SELECT broker_id, session_token FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
-		Scan(&existingBroker, &existingToken)
+	// What the row says about the session it holds, read under its lock
+	// and judged by the database's clock, the one that wrote the times.
+	var (
+		connected bool
+		expired   bool
+		willDue   bool
+		hasWill   bool
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT broker_id, session_token, connected,
+		       COALESCE(session_expires_at <= now(), false) OR COALESCE(expiry_interval = 0, false),
+		       COALESCE(will_fire_at <= now(), true),
+		       will_topic IS NOT NULL
+		  FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
+		Scan(&existingBroker, &existingToken, &connected, &expired, &willDue, &hasWill)
 	switch err {
 	case nil:
 		existed = true
@@ -509,6 +527,41 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 		existed = false
 	default:
 		return uuid.Nil, uuid.Nil, false, err
+	}
+
+	// A row that is not connected is a session whose connection is over;
+	// this is the test the janitor jobs apply too, so CONNECT and the
+	// janitor reach the same verdict whichever gets the row first.
+	// Whether that session still exists is for this CONNECT to decide, not
+	// for whichever janitor tick comes next [MQTT-4.1.0-2]: past its expiry
+	// it has ended, and what is left of it must not be resumed.
+	// So has a session that was to end with its connection and is still
+	// here (expiry_interval 0: repairSessions deletes those).
+	away := existed && !connected
+	c.priorEnded = away && expired
+	// Its will is owed if the delay ran out or the session ended before
+	// this connection arrived [MQTT-3.1.2-8]; Clean Start ends it too.
+	// Published here, before CONNACK, so it precedes anything the new
+	// connection publishes.
+	if away && hasWill && (willDue || expired || c.cleanStart) {
+		res, perr := c.publishOwedWill(ctx, tx)
+		if perr != nil {
+			c.eng.logger.Error("will owed by the previous connection could not be published; dropped",
+				"client", c.clientID, "err", perr)
+		} else {
+			owedWill = &res
+		}
+	}
+	if c.priorEnded {
+		for _, q := range []string{
+			`DELETE FROM subscriptions WHERE client_id=$1`,
+			`DELETE FROM deliveries WHERE client_id=$1`,
+			`DELETE FROM inbound_qos2 WHERE client_id=$1`,
+		} {
+			if _, err := tx.Exec(ctx, q, c.clientID); err != nil {
+				return uuid.Nil, uuid.Nil, false, err
+			}
+		}
 	}
 
 	expiry := defaultExpiryFor(pk)
@@ -568,6 +621,54 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 	}
 	c.sessionToken = newToken
 	return prevBroker, prevToken, !existed, nil
+}
+
+// owedWillTimeout bounds each statement of a will published at CONNECT, so
+// that a will that cannot be published costs the client a few seconds and
+// not its connection.
+const owedWillTimeout = "2s"
+
+// publishOwedWill publishes the will a previous connection left in the row,
+// inside a savepoint: if it fails, the CONNECT's transaction carries on.
+func (c *Conn) publishOwedWill(ctx context.Context, tx pgx.Tx) (publishResult, error) {
+	// The will is read only now that it is known to be owed: its payload
+	// can be megabytes, and most CONNECTs find no will to publish.
+	var (
+		w      willMessage
+		qos    *int16
+		retain *bool
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT will_topic, will_payload, will_qos, will_retain, will_properties
+		  FROM sessions WHERE client_id=$1`, c.clientID).
+		Scan(&w.Topic, &w.Payload, &qos, &retain, &w.Props); err != nil {
+		return publishResult{}, err
+	}
+	if qos != nil {
+		w.QoS = byte(*qos)
+	}
+	w.Retain = retain != nil && *retain
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return publishResult{}, err
+	}
+	_, err = sp.Exec(ctx, `SET LOCAL statement_timeout = '`+owedWillTimeout+`'`)
+	var res publishResult
+	if err == nil {
+		res, err = c.eng.publishTx(ctx, sp, publishCore{
+			Topic: w.Topic, Payload: w.Payload, QoS: w.QoS, Retain: w.Retain, Properties: w.Props,
+		})
+	}
+	if err == nil {
+		_, err = sp.Exec(ctx, `SET LOCAL statement_timeout TO DEFAULT`)
+	}
+	if err != nil {
+		if rerr := sp.Rollback(ctx); rerr != nil {
+			return publishResult{}, errors.Join(err, rerr)
+		}
+		return publishResult{}, err
+	}
+	return res, sp.Commit(ctx)
 }
 
 func defaultExpiryFor(pk *packets.Packet) *int32 {

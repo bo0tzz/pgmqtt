@@ -212,6 +212,7 @@ func (p *Pod) Connect(t *testing.T, clientID string, opts ...func(*packets.Packe
 	if resp.ReasonCode != 0 {
 		t.Fatalf("connack reason=%d", resp.ReasonCode)
 	}
+	tc.SessionPresent = resp.SessionPresent
 	return tc
 }
 
@@ -283,6 +284,8 @@ func (h *Harness) TCPAddr() string { return h.tcpAddr }
 // TestClient is a minimal codec-driven MQTT client used by engine tests.
 type TestClient struct {
 	Conn   net.Conn
+	// SessionPresent is the flag from the CONNACK.
+	SessionPresent bool
 	r      *mqttwire.Reader
 	pktid  atomic.Uint32
 	closed bool
@@ -372,6 +375,7 @@ func (h *Harness) Connect(t *testing.T, clientID string, opts ...func(*packets.P
 	if resp.ReasonCode != 0 {
 		t.Fatalf("connack reason=%d", resp.ReasonCode)
 	}
+	tc.SessionPresent = resp.SessionPresent
 	return tc
 }
 

@@ -55,6 +55,9 @@ type Conn struct {
 
 	keepalive       time.Duration
 	cleanStart      bool
+	// priorEnded: the row this CONNECT found held a session that had
+	// already ended (past its expiry), so this is a new session.
+	priorEnded      bool
 	willTopic       string
 	willPayload     []byte
 	willQoS         byte
