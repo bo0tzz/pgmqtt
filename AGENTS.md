@@ -44,9 +44,13 @@ In CI:
   against CNPG; `paho v3+v5 (single broker)` runs `validate.sh tier2`.
   All green is your gate to merge.
   Dependency scanning lives in its own `govulncheck (deps)` job so an
-  upstream advisory doesn't read as a test failure; it still gates merge.
-  For the same reason `validate.sh` doesn't run govulncheck in any tier;
-  pass `--vulncheck` (or `make validate ... VULNCHECK=1`) to add it.
+  upstream advisory doesn't read as a test failure. For the same reason
+  `validate.sh` doesn't run govulncheck in any tier; pass `--vulncheck`
+  (or `make validate ... VULNCHECK=1`) to add it. The job scans only PRs
+  that change `go.mod` or `go.sum`, so a new advisory can't fail
+  unrelated PRs. On any other PR it passes without scanning, and it
+  doesn't run on main or tags. On a dependency PR a red scan still
+  gates merge.
 - Publishing is part of `ci.yml` too. `docker` pushes the image on main
   and on tags, and only after `test`, `helm-lint`, conformance and smoke
   have passed. On a tag, `chart` then publishes the chart (it calls

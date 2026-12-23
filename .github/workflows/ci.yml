@@ -54,15 +54,31 @@ jobs:
     # look like broken code at a glance on the PR checks list. Nothing
     # `needs:` this job, so a red scan blocks the merge without skipping
     # docker/smoke.
+    # Only PRs that change go.mod or go.sum are scanned, so a newly published
+    # advisory can't fail unrelated PRs. The job still runs (and passes) on
+    # every other PR, in case it is a required check.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: check for dependency changes
+        id: deps
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- go.mod go.sum; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-go@v7
+        if: steps.deps.outputs.changed == 'true'
         with:
           go-version-file: go.mod
           cache: true
       - name: govulncheck
+        if: steps.deps.outputs.changed == 'true'
         # Pinned to @latest deliberately. Unlike build-time tooling where
         # reproducibility matters, a vulnerability scanner is *more* useful
         # the newer it is — each release ships a larger known-vuln database
