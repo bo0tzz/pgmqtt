@@ -235,7 +235,7 @@ func (c *Conn) run(ctx context.Context) {
 		if err := c.dispatch(ctx, &pk); err != nil {
 			// io.EOF / errClientDisconnect signals "this is a normal close" —
 			// don't log at warn level. Real dispatch errors stay at warn.
-			if !errors.Is(err, io.EOF) && !errors.Is(err, errClientDisconnect) {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, errClientDisconnect) && !errors.Is(err, errMalformedFilter) {
 				c.eng.logger.Warn("dispatch", "client", c.clientID, "type", pk.FixedHeader.Type, "err", err)
 			}
 			cause = err
