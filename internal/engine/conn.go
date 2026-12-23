@@ -99,6 +99,9 @@ type Conn struct {
 	// end anyway. The token is what keeps the will from being published
 	// for a client that moved rather than went away.
 	takenOver         atomic.Bool
+	// sessionLost is set when the sweep found this connection's session
+	// row gone. finish then ends the session from what the Conn holds.
+	sessionLost atomic.Bool
 	closed            chan struct{}
 	once              sync.Once
 
@@ -237,6 +240,16 @@ func (c *Conn) run(ctx context.Context) {
 			// don't log at warn level. Real dispatch errors stay at warn.
 			if !errors.Is(err, io.EOF) && !errors.Is(err, errClientDisconnect) {
 				c.eng.logger.Warn("dispatch", "client", c.clientID, "type", pk.FixedHeader.Type, "err", err)
+			}
+			if sessionRowMissing(err) {
+				// Postgres has just said this client has no sessions row.
+				c.sessionLost.Store(true)
+				if c.protocol == mqttwire.ProtocolMQTT5 {
+					_ = c.write(&packets.Packet{
+						FixedHeader: packets.FixedHeader{Type: packets.Disconnect},
+						ReasonCode:  sessionLostReason,
+					})
+				}
 			}
 			cause = err
 			return
@@ -779,6 +792,12 @@ func (c *Conn) finish(cause error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), endSessionTimeout)
 	defer cancel()
+	if c.sessionLost.Load() {
+		if err := c.eng.endLostSession(ctx, c.sessionEnd()); err != nil {
+			c.eng.logger.Warn("end lost session", "client", c.clientID, "err", err)
+		}
+		return
+	}
 	ended, err := c.eng.endSession(ctx, c.sessionEnd())
 	switch {
 	case err != nil:

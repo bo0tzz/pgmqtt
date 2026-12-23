@@ -348,60 +348,88 @@ func (e *Engine) updateCapacityGauge() {
 	e.metrics.ConnectionsCapacityRatio.Set(float64(current) / float64(maxConns))
 }
 
+// sweepOrphanedSockets closes local connections that no longer have their
+// session: the row is gone, or it carries another connection's token.
+//
+// Candidate for #59. A connection is registered only after the
+// transaction that wrote its row and token has committed, so a registered
+// connection whose (client_id, session_token) is not in `sessions` on a
+// primary has lost it: a newer CONNECT rotated the token (takeover whose
+// NOTIFY we missed), or the write itself is gone (failover that lost it).
 func (e *Engine) sweepOrphanedSockets(ctx context.Context) error {
 	self := e.BrokerID()
 	if self == uuid.Nil {
-		// Listener hasn't assigned us a broker UUID yet; can't compare
-		// ownership. Skip — once SetBrokerID lands the next tick handles it.
 		return nil
 	}
 	e.connsMu.RLock()
+	conns := make(map[string]*Conn, len(e.conns))
 	clientIDs := make([]string, 0, len(e.conns))
-	for id := range e.conns {
+	tokens := make([]uuid.UUID, 0, len(e.conns))
+	for id, c := range e.conns {
+		conns[id] = c
 		clientIDs = append(clientIDs, id)
+		tokens = append(tokens, c.sessionToken)
 	}
 	e.connsMu.RUnlock()
 	if len(clientIDs) == 0 {
 		return nil
 	}
 	rows, err := e.pool.Query(ctx, `
-		SELECT client_id, broker_id
-		  FROM sessions
-		 WHERE client_id = ANY($1)
-		   AND broker_id IS NOT NULL
-		   AND broker_id != $2
-	`, clientIDs, self)
+		SELECT a.client_id, s.session_token, s.broker_id, pg_is_in_recovery()
+		  FROM unnest($1::text[], $2::uuid[]) AS a(client_id, token)
+		  LEFT JOIN sessions s ON s.client_id = a.client_id
+		 WHERE s.session_token IS DISTINCT FROM a.token
+	`, clientIDs, tokens)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	type orphan struct {
-		clientID string
-		owner    uuid.UUID
+	type verdict struct {
+		c     *Conn
+		lost  bool
+		owner *uuid.UUID
 	}
-	var orphans []orphan
+	var act []verdict
 	for rows.Next() {
 		var cid string
-		var bid uuid.UUID
-		if err := rows.Scan(&cid, &bid); err != nil {
+		var token, owner *uuid.UUID
+		var inRecovery bool
+		if err := rows.Scan(&cid, &token, &owner, &inRecovery); err != nil {
 			return err
 		}
-		orphans = append(orphans, orphan{clientID: cid, owner: bid})
+		if inRecovery {
+			// A standby may be behind; what it lacks proves nothing.
+			return errors.New("ownership sweep ran on a standby; ignoring its answer")
+		}
+		c := conns[cid]
+		switch {
+		case token == nil:
+			act = append(act, verdict{c: c, lost: true})
+		case *token != c.sessionToken:
+			act = append(act, verdict{c: c, owner: owner})
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, o := range orphans {
-		c, ok := e.ConnFor(o.clientID)
-		if !ok {
+	for _, v := range act {
+		if v.lost {
+			e.logger.Warn("session row lost: closing connection so the client starts a new session",
+				"client", v.c.clientID)
+			v.c.sessionLost.Store(true)
+			v.c.Disconnect(sessionLostReason)
 			continue
 		}
-		e.logger.Info("orphaned socket: closing (sessions.broker_id != self)",
-			"client", o.clientID, "owner", o.owner, "self", self)
-		c.Shutdown()
+		e.logger.Info("orphaned socket: closing (session row has another connection's token)",
+			"client", v.c.clientID, "owner", v.owner, "self", self)
+		v.c.ShutdownForTakeover()
 	}
 	return nil
 }
+
+// sessionLostReason is the v5 DISCONNECT reason code sent to a client
+// whose session state the server has lost.
+const sessionLostReason = 0x98
 
 // TCPAddr returns the bound TCP address (post-Listen). Useful for tests using :0.
 func (e *Engine) TCPAddr() net.Addr {

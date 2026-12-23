@@ -57,6 +57,9 @@ func (e *Engine) NotifyDelivery(messageID int64) {
 func (e *Engine) AfterListenerReconnect() {
 	e.dispatch(func(ctx context.Context) {
 		e.AttestOwnedSessions(ctx)
+		if err := e.sweepOrphanedSockets(ctx); err != nil {
+			e.logger.Warn("ownership sweep after listener reconnect", "err", err)
+		}
 		e.KickAllDrains()
 	})
 }

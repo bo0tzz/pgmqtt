@@ -18,3 +18,8 @@ func SetWriteTimeoutForTest(d time.Duration) (restore func()) {
 	writeTimeout = d
 	return func() { writeTimeout = prev }
 }
+
+// SweepOrphanedSocketsForTest runs one pass of the ownership sweep.
+func (e *Engine) SweepOrphanedSocketsForTest(ctx context.Context) error {
+	return e.sweepOrphanedSockets(ctx)
+}

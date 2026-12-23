@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	mqttwire "github.com/bo0tzz/pgmqtt/internal/mqtt"
 )
@@ -436,4 +437,71 @@ func (e *Engine) fireDueWill(ctx context.Context, clientID string) (bool, error)
 		e.metrics.WillFireLatenessSeconds.Observe(max(time.Since(fireAt).Seconds(), 0))
 	}
 	return true, nil
+}
+
+// endLostSession records the end of a session whose row is gone (#59
+// candidate). The session cannot continue, so it ends here and now: the
+// will is published without waiting for a Will Delay, and nothing is
+// kept.
+//
+// There is no row to lock, so the transaction first inserts one. That
+// makes a CONNECT for the same client id wait for this commit (its INSERT
+// blocks on the key), so the will is ordered before anything the new
+// connection publishes. If a row already exists, a new connection has
+// taken the client id and the will is not published.
+func (e *Engine) endLostSession(ctx context.Context, s sessionEnd) error {
+	tx, err := e.beginTxTimed(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	ct, err := tx.Exec(ctx, `
+		INSERT INTO sessions (client_id, broker_id, connected, protocol_version, clean_start, session_token)
+		VALUES ($1, $2, false, 4, true, $3)
+		ON CONFLICT (client_id) DO NOTHING
+	`, s.ClientID, s.Owner, s.Token)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return nil
+	}
+	var (
+		willRes   publishResult
+		published bool
+	)
+	if s.Will != nil {
+		willRes, err = e.publishTx(ctx, tx, publishCore{
+			Topic: s.Will.Topic, Payload: s.Will.Payload, QoS: s.Will.QoS,
+			Retain: s.Will.Retain, Properties: s.Will.Props,
+		})
+		if err != nil {
+			return err
+		}
+		published = true
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM deliveries WHERE client_id=$1`, s.ClientID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE client_id=$1`, s.ClientID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if published {
+		e.afterWillPublished(ctx, willRes)
+	}
+	return nil
+}
+
+// sessionRowMissing reports whether err is a write of this connection's
+// own state refused because its client id has no sessions row.
+func sessionRowMissing(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		return false
+	}
+	return pgErr.ConstraintName == "subscriptions_client_id_fkey" ||
+		pgErr.ConstraintName == "inbound_qos2_client_id_fkey"
 }

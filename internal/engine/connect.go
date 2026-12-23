@@ -297,10 +297,16 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 			return c.dropConnectOnInfraError("session cleanup", err)
 		}
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE sessions SET will_fire_at=NULL, session_expires_at=NULL WHERE client_id=$1`,
-		c.clientID); err != nil {
+	ct, err := tx.Exec(ctx,
+		`UPDATE sessions SET will_fire_at=NULL, session_expires_at=NULL WHERE client_id=$1 AND session_token=$2`,
+		c.clientID, c.sessionToken)
+	if err != nil {
 		return c.dropConnectOnInfraError("session cleanup", err)
+	}
+	if ct.RowsAffected() == 0 {
+		// The row this CONNECT wrote a moment ago is gone or is another
+		// connection's now. No CONNACK: the client retries.
+		return c.dropConnectOnInfraError("session cleanup", errors.New("session row lost or taken over before CONNACK"))
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return c.dropConnectOnInfraError("session cleanup", err)
