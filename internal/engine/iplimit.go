@@ -366,7 +366,10 @@ func (l *ipLimiter) makeRoom(now time.Time) {
 			}
 			// An auth failure may have locked the address out since
 			// the walk looked at it.
-			if !c.e.lockedOutUntil(now).IsZero() {
+			if until := c.e.lockedOutUntil(now); !until.IsZero() {
+				if soonestUntil.IsZero() || until.Before(soonestUntil) {
+					soonest, soonestUntil = c, until
+				}
 				continue
 			}
 			if l.remove(c.addr, c.e) {
