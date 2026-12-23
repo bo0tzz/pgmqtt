@@ -45,7 +45,7 @@ In CI:
   All green is your gate to merge.
 - `govulncheck.yml` runs `govulncheck (deps)` only on PRs that change
   `go.mod` or `go.sum`, so a newly published advisory can't fail
-  unrelated PRs or main. On a dependency PR a red scan gates merge.
+  unrelated PRs or main. Don't merge a dependency PR whose scan is red.
   govulncheck reports only vulnerable code that is called, so a
   code-only PR that starts calling a known-vulnerable function in an
   unchanged dependency isn't scanned either. `validate.sh` doesn't run
