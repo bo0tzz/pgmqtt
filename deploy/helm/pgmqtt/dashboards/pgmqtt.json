@@ -1243,7 +1243,7 @@
     {
       "type": "timeseries",
       "title": "Will fire lateness",
-      "description": "How long after its scheduled time the janitor fired a delayed will. Should stay within about one janitor interval (1 s by default); more means the janitor is falling behind or was not running.",
+      "description": "How long after its scheduled time a delayed will was published, by the janitor or by its client's next CONNECT. Should stay within about one janitor interval (1 s by default); more means the janitor is falling behind or was not running, and clients that reconnect are then the ones publishing overdue wills.",
       "gridPos": {
         "h": 8,
         "w": 8,
