@@ -76,12 +76,18 @@ func sharedOrSkip(ctx context.Context, t *testing.T) *Shared {
 	t.Helper()
 	s, err := SharedContainer(ctx)
 	if err != nil {
-		if envOn("CI") || envOn("PGMQTT_TEST_REQUIRE_DB") {
+		if Required() {
 			t.Fatalf("postgres testcontainer unavailable (start Docker or set PGMQTT_TEST_DATABASE_URL): %v", err)
 		}
 		t.Skipf("postgres testcontainer unavailable: %v", err)
 	}
 	return s
+}
+
+// Required reports whether a test that cannot get what it needs to run
+// (Postgres, a Kubernetes control plane) has to fail instead of skip.
+func Required() bool {
+	return envOn("CI") || envOn("PGMQTT_TEST_REQUIRE_DB")
 }
 
 func envOn(key string) bool {

@@ -25,6 +25,9 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      - name: envtest binaries
+        run: echo "KUBEBUILDER_ASSETS=$(bash scripts/envtest-assets.sh)" >> "$GITHUB_ENV"
+
       - name: go test
         run: go test ./... -count=1 -timeout 5m
 

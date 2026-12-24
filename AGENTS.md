@@ -21,11 +21,22 @@ testcontainer, and under `validate.sh` (and in CI) a test that cannot
 get one fails instead of skipping. A bare `go test ./...` on a machine
 without Docker still skips those tests, which is most of them.
 
+The operator's `TestAPIServer_*` tests run against a real kube-apiserver
+and etcd (controller-runtime's envtest), which need no Docker. Their
+binaries come from `scripts/envtest-assets.sh`: it downloads them on
+first use and prints their directory, for `KUBEBUILDER_ASSETS`.
+`validate.sh` and CI's `test` job call it, and there those tests fail
+without the binaries. A bare `go test` skips them. The Kubernetes
+version is pinned in that script; the version of the tool that fetches
+the binaries follows controller-runtime's in `go.mod`.
+
 What each tier closes that the prior tier misses:
 
 - **tier1** — vet, the whole Go suite under `-race`, chart lint + four
   renders + strict parse. Catches compile errors, SQL-path and engine
-  regressions, data races, and chart structure problems (typoed values
+  regressions, data races, what the operator does against a real API
+  server (leader election, informers, the CRD's schema), and chart
+  structure problems (typoed values
   keys, duplicate label keys that helm emits but Flux/kustomize reject).
 - **tier2** — paho v3+v5 conformance against a single broker, plus a
   second, non-race run of the suite for the coverage profile. Catches
