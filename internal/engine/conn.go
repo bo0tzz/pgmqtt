@@ -73,6 +73,17 @@ type Conn struct {
 	// slot is released, so the window never ends up wider than agreed.
 	inflightOverdraft atomic.Int32
 
+	// held is every packet id this connection has sent a delivery under
+	// and not yet seen completed, with the delivery's QoS. An
+	// acknowledgement counts only for an id in it, and gives the slot
+	// back whatever has become of the row.
+	heldMu sync.Mutex
+	held   map[uint16]byte
+
+	// unsettled is a claim whose statement failed, so that it may or
+	// may not have committed. Sender goroutine only.
+	unsettled *unsettledClaim
+
 	// senderActive is set once the sender goroutine is running.
 	// closeNotice holds a requested server-side close: 0 for none,
 	// otherwise 0x100 | the v5 DISCONNECT reason code to send first.
@@ -600,6 +611,30 @@ func (c *Conn) holdInflight() {
 	}
 }
 
+func (c *Conn) hold(pid uint16, qos byte) {
+	c.heldMu.Lock()
+	if c.held == nil {
+		c.held = make(map[uint16]byte)
+	}
+	c.held[pid] = qos
+	c.heldMu.Unlock()
+}
+
+func (c *Conn) holds(pid uint16, qos byte) bool {
+	c.heldMu.Lock()
+	defer c.heldMu.Unlock()
+	q, ok := c.held[pid]
+	return ok && q == qos
+}
+
+// completed forgets a held packet id and gives its slot back.
+func (c *Conn) completed(pid uint16) {
+	c.heldMu.Lock()
+	delete(c.held, pid)
+	c.heldMu.Unlock()
+	c.returnInflight()
+}
+
 // returnInflight releases a flow-control slot and wakes the sender.
 func (c *Conn) returnInflight() {
 	if c.inflight == nil {
@@ -735,7 +770,7 @@ func (c *Conn) Shutdown() { c.shutdown() }
 // adopted by a new owner). Safe to call from outside the conn's goroutine.
 func (c *Conn) ShutdownForTakeover() {
 	c.takenOver.Store(true)
-	c.shutdown()
+	c.Disconnect(0x8E)
 }
 
 // SessionToken returns the per-conn session_token captured at takeover
@@ -837,47 +872,70 @@ func (c *Conn) handleGracefulDisconnect(_ context.Context, pk *packets.Packet) e
 	return errClientDisconnect
 }
 
-// handlePuback / handlePubrec / handlePubrel / handlePubcomp — receiver-side
-// acknowledgement of QoS>0 deliveries this Pod sent.
+// The acknowledgement statements carry the token check of the sender's
+// fence (see claimInflightSQL) without its row lock. Without the lock
+// the check is as of the statement's start, and so is the row it finds
+// by packet id: what it changes was in flight under that id for this
+// connection while it still owned the session, which is a true
+// acknowledgement. A row a later connection put in flight is not
+// visible to it. The lock would add nothing but a multixact on the
+// sessions row whenever a reader and a sender overlap.
+const (
+	ackDeleteSQL = `
+		WITH own AS MATERIALIZED (
+			SELECT 1 FROM sessions WHERE client_id = $1 AND session_token = $4
+		), del AS (
+			DELETE FROM deliveries
+			 WHERE client_id = $1 AND packet_id = $2 AND qos = $3 AND EXISTS (SELECT 1 FROM own)
+		)
+		SELECT EXISTS (SELECT 1 FROM own)`
 
-func (c *Conn) handlePuback(ctx context.Context, pk *packets.Packet) error {
-	ct, err := c.eng.pool.Exec(ctx,
-		`DELETE FROM deliveries WHERE client_id=$1 AND packet_id=$2 AND qos=1`,
-		c.clientID, pk.PacketID)
-	if err != nil {
+	ackReceivedSQL = `
+		WITH own AS MATERIALIZED (
+			SELECT 1 FROM sessions WHERE client_id = $1 AND session_token = $3
+		), upd AS (
+			UPDATE deliveries SET state = 2
+			 WHERE client_id = $1 AND packet_id = $2 AND qos = 2 AND state = 1 AND EXISTS (SELECT 1 FROM own)
+		)
+		SELECT EXISTS (SELECT 1 FROM own)`
+)
+
+// acknowledge ends the delivery this connection sent under pid and
+// gives its slot back. An acknowledgement for an id this connection is
+// not waiting on is ignored.
+func (c *Conn) acknowledge(ctx context.Context, pid uint16, qos byte) error {
+	if !c.holds(pid, qos) {
+		return nil
+	}
+	var owner bool
+	if err := c.eng.pool.QueryRow(ctx, ackDeleteSQL, c.clientID, int(pid), int(qos), c.sessionToken).Scan(&owner); err != nil {
 		return err
 	}
-	// Only release the outbound flow-control slot when we actually
-	// completed a known QoS-1 delivery. A PUBACK for an unknown packet
-	// id (bogus pid, replay, or a misbehaving v5 client) consumed no
-	// slot — unconditionally calling returnInflight here would inflate
-	// the outbound window past ReceiveMaximum on subsequent sends.
-	// Spec-wise this is a Protocol Error and a v5 server SHOULD emit
-	// DISCONNECT 0x82; that's owned by a separate change.
-	if ct.RowsAffected() > 0 {
-		c.returnInflight()
+	c.completed(pid)
+	if !owner {
+		return c.superseded(errNotOwner)
 	}
 	return nil
 }
 
+func (c *Conn) handlePuback(ctx context.Context, pk *packets.Packet) error {
+	return c.acknowledge(ctx, pk.PacketID, 1)
+}
+
 func (c *Conn) handlePubrec(ctx context.Context, pk *packets.Packet) error {
-	// [MQTT-4.3.3 / 3.5.2.1] If the receiver returns PUBREC with a reason
-	// code ≥ 0x80, the QoS-2 message is treated as completed: discard the
-	// outbound delivery row, release the inflight slot, do NOT send PUBREL.
+	// [MQTT-4.4.0-2]: a PUBREC with a reason code of 0x80 or above ends
+	// the delivery; no PUBREL follows.
 	if pk.ReasonCode >= 0x80 {
-		ct, err := c.eng.pool.Exec(ctx,
-			`DELETE FROM deliveries WHERE client_id=$1 AND packet_id=$2 AND qos=2`,
-			c.clientID, pk.PacketID)
-		// As in handlePuback: only a delivery we knew about held a slot.
-		if err == nil && ct.RowsAffected() > 0 {
-			c.returnInflight()
-		}
-		return err
+		return c.acknowledge(ctx, pk.PacketID, 2)
 	}
-	if _, err := c.eng.pool.Exec(ctx,
-		`UPDATE deliveries SET state=2 WHERE client_id=$1 AND packet_id=$2 AND qos=2 AND state=1`,
-		c.clientID, pk.PacketID); err != nil {
-		return err
+	if c.holds(pk.PacketID, 2) {
+		var owner bool
+		if err := c.eng.pool.QueryRow(ctx, ackReceivedSQL, c.clientID, int(pk.PacketID), c.sessionToken).Scan(&owner); err != nil {
+			return err
+		}
+		if !owner {
+			return c.superseded(errNotOwner)
+		}
 	}
 	return c.write(&packets.Packet{
 		FixedHeader: packets.FixedHeader{Type: packets.Pubrel, Qos: 1},
@@ -916,19 +974,7 @@ func (c *Conn) handlePubrel(ctx context.Context, pk *packets.Packet) error {
 }
 
 func (c *Conn) handlePubcomp(ctx context.Context, pk *packets.Packet) error {
-	ct, err := c.eng.pool.Exec(ctx,
-		`DELETE FROM deliveries WHERE client_id=$1 AND packet_id=$2 AND qos=2`,
-		c.clientID, pk.PacketID)
-	if err != nil {
-		return err
-	}
-	// Same gating as handlePuback: a PUBCOMP for an unknown packet id
-	// consumed no outbound slot; releasing one would inflate the window
-	// past ReceiveMaximum.
-	if ct.RowsAffected() > 0 {
-		c.returnInflight()
-	}
-	return nil
+	return c.acknowledge(ctx, pk.PacketID, 2)
 }
 
 func (c *Conn) handleUnsubscribe(ctx context.Context, pk *packets.Packet) error {

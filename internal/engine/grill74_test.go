@@ -485,6 +485,9 @@ func TestG74TakeoverTellsAV5Client(t *testing.T) {
 			}
 			old := mh.Pods[0].Connect(t, id, opts)
 			defer old.Kill()
+			// A connection taken over before its sender has started is
+			// closed with nothing sent; the SUBACK shows it is past that.
+			old.Subscribe(t, "g74/8e", 0)
 			newPod := mh.Pods[0]
 			if tc.cross {
 				newPod = mh.Pods[1]
@@ -510,5 +513,80 @@ func TestG74TakeoverTellsAV5Client(t *testing.T) {
 				t.Fatalf("connection still open after the DISCONNECT")
 			}
 		})
+	}
+}
+
+// Point 1, the case the token check lets through without the row lock:
+// the old connection's acknowledgement is already running when the
+// session is taken over, so it still deletes the row, which the new
+// connection has meanwhile resent. That acknowledgement is a true one
+// for that message. What has to hold is the new connection's window.
+func TestG74AckInProgressWhenTheSessionIsTakenOver(t *testing.T) {
+	t.Parallel()
+	mh := enginetest.NewMultiHarness(t, 2, nil)
+	const id = "g74-inprogress"
+	ctx := context.Background()
+	old := mh.Pods[0].Connect(t, id, persistent, receiveMax(1))
+	defer old.Kill()
+	old.Subscribe(t, "g74/#", 1)
+	pub0 := mh.Pods[0].Connect(t, id+"-pub0")
+	defer pub0.Close()
+	pub := mh.Pods[1].Connect(t, id+"-pub")
+	defer pub.Close()
+
+	pub0.Publish(t, "g74/a", []byte("m1"), 1, false)
+	first := nextUnacked(old, 5*time.Second)
+	if first == nil {
+		t.Fatalf("old connection never got m1")
+	}
+
+	tx, err := mh.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM deliveries WHERE client_id=$1 FOR UPDATE`, id); err != nil {
+		t.Fatal(err)
+	}
+	sendAck(t, old, packets.Puback, first.PacketID)
+	waitFor(t, "the old connection's acknowledgement to be waiting on the row", func() bool {
+		var n int
+		_ = mh.Pool.QueryRow(ctx, `
+			SELECT count(*) FROM pg_stat_activity
+			 WHERE datname = current_database() AND wait_event_type = 'Lock'
+			   AND query LIKE '%DELETE FROM deliveries%' AND pid <> pg_backend_pid()`).Scan(&n)
+		return n == 1
+	})
+
+	type connected struct{ c *enginetest.TestClient }
+	done := make(chan connected, 1)
+	go func() { done <- connected{mh.Pods[1].Connect(t, id, persistent, receiveMax(1))} }()
+	var nu *enginetest.TestClient
+	select {
+	case r := <-done:
+		nu = r.c
+		t.Logf("the takeover did not wait for the acknowledgement in progress")
+	case <-time.After(time.Second):
+		t.Logf("the takeover waits for the acknowledgement in progress")
+	}
+	// Let the new connection resend before the old acknowledgement lands.
+	time.Sleep(300 * time.Millisecond)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if nu == nil {
+		nu = (<-done).c
+	}
+	defer nu.Kill()
+	resent := nextUnacked(nu, time.Second)
+	time.Sleep(200 * time.Millisecond)
+	t.Logf("new connection was resent: %v; rows after the old acknowledgement finished: %v",
+		resent != nil, deliveriesOf(t, mh.Pool, id))
+	if resent != nil {
+		sendAck(t, nu, packets.Puback, resent.PacketID)
+	}
+	pub.Publish(t, "g74/a", []byte("m2"), 1, false)
+	if pk := nextUnacked(nu, 3*time.Second); pk == nil || string(pk.Payload) != "m2" {
+		t.Fatalf("new connection did not get m2: %+v (rows: %v)", pk, deliveriesOf(t, mh.Pool, id))
 	}
 }

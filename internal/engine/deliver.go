@@ -160,6 +160,9 @@ type queuedDelivery struct {
 // something changes: a new delivery, or an acknowledgement freeing a
 // Receive Maximum slot. Only the sender goroutine calls it.
 func (c *Conn) drainBatch(ctx context.Context) (int, error) {
+	if err := c.settleClaim(ctx); err != nil {
+		return 0, c.superseded(err)
+	}
 	// With the window full, QoS>0 rows have to wait, but QoS 0 behind
 	// them need not: ordering is only promised within a QoS level.
 	canQoS1 := c.inflightAvailable()
@@ -249,6 +252,9 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 	}
 
 	for _, o := range send {
+		if c.closeNotice.Load() != 0 {
+			return disposed, nil
+		}
 		if o.d.qos == 0 {
 			if !claimed[o.d.id] {
 				continue
@@ -399,6 +405,44 @@ const (
 		SELECT EXISTS (SELECT 1 FROM own), ARRAY(SELECT id FROM del)`
 )
 
+type unsettledClaim struct {
+	deliveryID int64
+	pid        uint16
+}
+
+// A claim that failed after it committed has left a row in flight that
+// was never written. Nothing was sent under its packet id and, checked
+// under the fence, no other connection has had the chance to resend it,
+// so it can go back to the queue, where its id puts it ahead of
+// everything that was queued behind it.
+const unclaimSQL = `
+	WITH own AS MATERIALIZED (
+		SELECT 1 FROM sessions
+		 WHERE client_id = $3 AND session_token = $4
+		   FOR SHARE
+	), upd AS (
+		UPDATE deliveries SET packet_id = NULL, state = 0
+		 WHERE id = $2 AND state = 1 AND packet_id = $1 AND EXISTS (SELECT 1 FROM own)
+	)
+	SELECT EXISTS (SELECT 1 FROM own)`
+
+func (c *Conn) settleClaim(ctx context.Context) error {
+	u := c.unsettled
+	if u == nil {
+		return nil
+	}
+	var owner bool
+	if err := c.eng.pool.QueryRow(ctx, unclaimSQL,
+		int(u.pid), u.deliveryID, c.clientID, c.sessionToken).Scan(&owner); err != nil {
+		return err
+	}
+	c.unsettled = nil
+	if !owner {
+		return errNotOwner
+	}
+	return nil
+}
+
 // claimInflight gives a queued QoS>0 delivery a packet id and marks it in
 // flight. False means the row was no longer queued. errNotOwner means
 // this connection has lost the session, and nothing was claimed.
@@ -421,6 +465,7 @@ func (c *Conn) claimInflight(ctx context.Context, deliveryID int64, pk *packets.
 		err = c.eng.grillFaultAt("claim-reply", c.clientID)
 	}
 	if err != nil {
+		c.unsettled = &unsettledClaim{deliveryID: deliveryID, pid: pid}
 		return false, err
 	}
 	if !owner {
@@ -430,6 +475,7 @@ func (c *Conn) claimInflight(ctx context.Context, deliveryID int64, pk *packets.
 		return false, nil
 	}
 	pk.PacketID = pid
+	c.hold(pid, pk.FixedHeader.Qos)
 	return true, nil
 }
 
@@ -466,7 +512,8 @@ func (c *Conn) superseded(err error) error {
 		return err
 	}
 	c.eng.logger.Info("closing a connection that no longer owns its session", "client", c.clientID)
-	c.ShutdownForTakeover()
+	c.takenOver.Store(true)
+	c.shutdown()
 	return nil
 }
 
@@ -540,6 +587,7 @@ func (c *Conn) resumeInflight(ctx context.Context) error {
 	for _, r := range batch {
 		if r.state == 2 {
 			c.holdInflight()
+			c.hold(uint16(r.packetID), r.qos)
 			if err := c.write(&packets.Packet{
 				FixedHeader: packets.FixedHeader{Type: packets.Pubrel, Qos: 1},
 				PacketID:    uint16(r.packetID),
@@ -561,6 +609,7 @@ func (c *Conn) resumeInflight(ctx context.Context) error {
 			continue
 		}
 		c.holdInflight()
+		c.hold(uint16(r.packetID), r.qos)
 		pk.FixedHeader.Dup = true
 		pk.PacketID = uint16(r.packetID)
 		c.applyTopicAlias(pk)

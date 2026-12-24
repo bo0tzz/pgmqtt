@@ -260,33 +260,6 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 		}
 	}
 
-	// Clean-start drops any persisted state from a prior session, and
-	// in any case we cancel pending will + session-expiry timers (the
-	// client beat the timer to reconnect). All three writes share one
-	// tx so a partial failure can't leave (e.g.) orphan subscriptions
-	// after a "session is gone" CONNACK or, conversely, the prior
-	// will_fire_at active after a successful clean reconnect.
-	cleanupStart := time.Now()
-	tx, err := c.eng.beginTxTimed(ctx, pgx.TxOptions{})
-	if err != nil {
-		return c.dropConnectOnInfraError("session cleanup", err)
-	}
-	defer tx.Rollback(ctx)
-	if c.cleanStart {
-		if err := deleteSessionState(ctx, tx, c.clientID); err != nil {
-			return c.dropConnectOnInfraError("session cleanup", err)
-		}
-	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE sessions SET will_fire_at=NULL, session_expires_at=NULL WHERE client_id=$1`,
-		c.clientID); err != nil {
-		return c.dropConnectOnInfraError("session cleanup", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return c.dropConnectOnInfraError("session cleanup", err)
-	}
-	c.eng.logSlowStage("connect", "session_cleanup", time.Since(cleanupStart), "client", c.clientID)
-
 	sessionPresent := !c.cleanStart && !newSession
 
 	cack := &packets.Packet{
@@ -337,14 +310,14 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 		var awaitingRelease int32
 		if err := c.eng.pool.QueryRow(ctx,
 			`SELECT count(*) FROM inbound_qos2 WHERE client_id=$1`, c.clientID).Scan(&awaitingRelease); err != nil {
-			c.eng.logger.Warn("count inbound qos2", "client", c.clientID, "err", err)
+			return fmt.Errorf("count inbound qos2: %w", err)
 		}
 		c.inboundInflight.Store(awaitingRelease)
 		if err := c.resumeInflight(ctx); err != nil {
-			c.eng.logger.Warn("resume in-flight deliveries", "client", c.clientID, "err", err)
 			if c.eng.metrics != nil {
 				c.eng.metrics.DrainSessionQueueFailuresTotal.WithLabelValues("reconnect").Inc()
 			}
+			return fmt.Errorf("resume in-flight deliveries: %w", err)
 		} else if c.eng.metrics != nil {
 			c.eng.metrics.DrainSessionQueueTotal.WithLabelValues("reconnect").Inc()
 		}
@@ -473,8 +446,7 @@ func (c *Conn) takeOwnershipAndRegister(ctx context.Context, pk *packets.Packet)
 	// takeover is also a session migration, not the client dying
 	// (MQTT-3.1.2.5).
 	if prev := c.eng.registerConn(c.clientID, c); prev != nil {
-		prev.takenOver.Store(true)
-		prev.shutdown()
+		prev.ShutdownForTakeover()
 	}
 	return prevBroker, prevToken, newSession, nil
 }
@@ -575,12 +547,15 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 			return uuid.Nil, uuid.Nil, false, err
 		}
 	}
-	if ended {
-		// [MQTT-4.1.0-2]: the session is over, whether or not a janitor
-		// has swept it yet. Its row is kept and rewritten below: another
-		// CONNECT for this client may be waiting for the row's lock, and
-		// one that waited for a row that was then deleted would see no
-		// row at all, not the one inserted in its place.
+	if ended || c.cleanStart {
+		// [MQTT-4.1.0-2]: an expired session is over, whether or not a
+		// janitor has swept it yet. Its row is kept and rewritten below:
+		// another CONNECT for this client may be waiting for the row's
+		// lock, and one that waited for a row that was then deleted would
+		// see no row at all, not the one inserted in its place.
+		//
+		// Clean start is done here too, under the row lock: afterwards
+		// the row may be another connection's.
 		if err := deleteSessionState(ctx, tx, c.clientID); err != nil {
 			return uuid.Nil, uuid.Nil, false, err
 		}
