@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -177,5 +179,284 @@ func TestIPLimiter_NilOrUnparseable(t *testing.T) {
 	// callers when the transport surfaces an unexpected RemoteAddr shape.
 	if !l.allowConnect("not-a-valid-addr") {
 		t.Fatalf("unparseable IP: want allow, got reject")
+	}
+}
+
+// --- map cap ---------------------------------------------------------
+
+// capAddr returns the i-th distinct test address.
+func capAddr(i int) string {
+	return netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}).String() + ":1883"
+}
+
+// evictCounts collects what a limiter reports to onEvict.
+type evictCounts struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func watchEvictions(l *ipLimiter) *evictCounts {
+	c := &evictCounts{n: map[string]int{}}
+	l.onEvict = func(kind string, n int) {
+		c.mu.Lock()
+		c.n[kind] += n
+		c.mu.Unlock()
+	}
+	return c
+}
+
+func (c *evictCounts) get(kind string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n[kind]
+}
+
+// rangeLen counts the entries actually in the map, to check the counter
+// that len() reports against.
+func rangeLen(l *ipLimiter) int {
+	n := 0
+	l.entries.Range(func(_, _ any) bool { n++; return true })
+	return n
+}
+
+// Five times the cap in distinct addresses, arriving a microsecond
+// apart so every entry still has a spent token and none is free to
+// drop: the map stays at or under the cap, no address is turned away,
+// and the entries dropped are the least recently seen.
+func TestIPLimiter_CapHoldsAndNeverRefuses(t *testing.T) {
+	l, clk := newTestLimiter(t, 5, 30)
+	l.maxEntries, l.evictBatch = 1000, 16
+	ev := watchEvictions(l)
+	const total = 5000
+	for i := 0; i < total; i++ {
+		clk.Advance(time.Microsecond)
+		if !l.allowConnect(capAddr(i)) {
+			t.Fatalf("address %d: refused on its first connect", i)
+		}
+		if got := l.len(); got > l.maxEntries {
+			t.Fatalf("after address %d: %d entries, cap is %d", i, got, l.maxEntries)
+		}
+	}
+	n := l.len()
+	if real := rangeLen(l); n != real {
+		t.Fatalf("counter says %d entries, map has %d", n, real)
+	}
+	if n < l.maxEntries-l.evictBatch {
+		t.Fatalf("%d entries left: evicted more than one batch (%d) under the cap %d", n, l.evictBatch, l.maxEntries)
+	}
+	if ev.get(evictActive) != total-n || ev.get(evictEmpty)+ev.get(evictLockedOut) != 0 {
+		t.Fatalf("want %d active evictions and no others, got %v", total-n, ev.n)
+	}
+	// What is left is exactly the n most recently seen addresses.
+	for i := 0; i < total; i++ {
+		_, ok := l.entries.Load(netip.MustParseAddrPort(capAddr(i)).Addr())
+		if want := i >= total-n; ok != want {
+			t.Fatalf("address %d of %d: tracked=%v, want %v with %d entries left", i, total, ok, want, n)
+		}
+	}
+}
+
+// The same with the real cap, as a check on the constants and on the
+// cost of an eviction pass over a full-size map.
+func TestIPLimiter_ProductionCap(t *testing.T) {
+	l, _ := newTestLimiter(t, 5, 30)
+	if l.maxEntries != 65536 {
+		t.Fatalf("default cap: want 65536, got %d", l.maxEntries)
+	}
+	for i := 0; i < l.maxEntries+3*l.evictBatch; i++ {
+		if !l.allowConnect(capAddr(i)) {
+			t.Fatalf("address %d: refused on its first connect", i)
+		}
+		if got := l.len(); got > l.maxEntries {
+			t.Fatalf("after address %d: %d entries, cap is %d", i, got, l.maxEntries)
+		}
+	}
+}
+
+// A locked-out address stays locked out through a flood of new
+// addresses, whether the entries around it are droppable or not.
+func TestIPLimiter_CapKeepsLockedOut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		step time.Duration // clock advance per new address
+		kind string        // the eviction kind the flood should cause
+	}{
+		{"others hold spent budget", 0, evictActive},
+		{"others are empty", time.Millisecond, evictEmpty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// One auth failure a minute, and a connect bucket that
+			// refills in a millisecond.
+			l, clk := newTestLimiter(t, 1000, 1)
+			l.maxEntries, l.evictBatch = 200, 8
+			l.penaltyDuration = time.Hour
+			ev := watchEvictions(l)
+			const bad = "198.51.100.7:443"
+			l.recordAuthFailure(bad)
+			l.recordAuthFailure(bad)
+			if !l.inPenaltyBox(bad) {
+				t.Fatalf("setup: address not locked out")
+			}
+			for i := 0; i < 2000; i++ {
+				clk.Advance(tc.step)
+				if !l.allowConnect(capAddr(i)) {
+					t.Fatalf("address %d: refused on its first connect", i)
+				}
+				if got := l.len(); got > l.maxEntries {
+					t.Fatalf("after address %d: %d entries, cap is %d", i, got, l.maxEntries)
+				}
+			}
+			if !l.inPenaltyBox(bad) {
+				t.Fatalf("locked-out address was let out by the flood; evictions %v", ev.n)
+			}
+			if ev.get(tc.kind) == 0 || ev.get(evictLockedOut) != 0 {
+				t.Fatalf("want %s evictions and no locked_out ones, got %v", tc.kind, ev.n)
+			}
+		})
+	}
+}
+
+// An address that has spent its connect bucket is the least recently
+// seen entry in a full map. It still keeps its entry, and so stays
+// limited, because the other entries hold nothing and go first.
+func TestIPLimiter_CapDropsEmptyBeforeSpent(t *testing.T) {
+	l, clk := newTestLimiter(t, 5, 30)
+	l.maxEntries, l.evictBatch = 100, 4
+	ev := watchEvictions(l)
+	const spent = "203.0.113.9:1883"
+	for i := 0; i < 5; i++ {
+		if !l.allowConnect(spent) {
+			t.Fatalf("setup: connect %d refused", i+1)
+		}
+	}
+	if l.allowConnect(spent) {
+		t.Fatalf("setup: sixth connect allowed")
+	}
+	// Everyone else connects once, after the spender, and then has time
+	// to refill that one token (200 ms at 5/s). The spender gets 1.3 of
+	// its 5 tokens back in the same time.
+	clk.Advance(10 * time.Millisecond)
+	for i := 0; i < 99; i++ {
+		l.allowConnect(capAddr(i))
+	}
+	clk.Advance(250 * time.Millisecond)
+	if got := l.len(); got != l.maxEntries {
+		t.Fatalf("setup: want a full map (%d), got %d", l.maxEntries, got)
+	}
+
+	if !l.allowConnect("192.0.2.200:1883") {
+		t.Fatalf("new address refused because the map was full")
+	}
+	if got := ev.get(evictEmpty); got != 99 {
+		t.Fatalf("want the 99 empty entries dropped, got %v", ev.n)
+	}
+	if n := ev.get(evictActive) + ev.get(evictLockedOut); n != 0 {
+		t.Fatalf("an entry holding information was dropped while empty ones were available: %v", ev.n)
+	}
+	// One token back, not a fresh bucket of five.
+	if !l.allowConnect(spent) {
+		t.Fatalf("spender: its one refilled token was refused")
+	}
+	if l.allowConnect(spent) {
+		t.Fatalf("spender got a fresh connect budget: its entry was dropped")
+	}
+}
+
+// When every entry is locked out there is nothing else to drop. The new
+// address is still let in and tracked, at the price of the one lockout
+// that was about to end anyway.
+func TestIPLimiter_CapAllLockedOut(t *testing.T) {
+	l, clk := newTestLimiter(t, 5, 1)
+	l.maxEntries, l.evictBatch = 4, 2
+	ev := watchEvictions(l)
+	for i := 0; i < 4; i++ {
+		l.recordAuthFailure(capAddr(i))
+		l.recordAuthFailure(capAddr(i))
+		if !l.inPenaltyBox(capAddr(i)) {
+			t.Fatalf("setup: address %d not locked out", i)
+		}
+		clk.Advance(time.Second) // address 0's lockout ends first
+	}
+	const fresh = "192.0.2.200:1883"
+	if !l.allowConnect(fresh) {
+		t.Fatalf("new address refused because the map was full")
+	}
+	if got := l.len(); got != 4 {
+		t.Fatalf("want 4 entries, got %d", got)
+	}
+	if got := ev.get(evictLockedOut); got != 1 || ev.get(evictActive)+ev.get(evictEmpty) != 0 {
+		t.Fatalf("want exactly one locked_out eviction, got %v", ev.n)
+	}
+	if l.inPenaltyBox(capAddr(0)) {
+		t.Fatalf("the lockout ending soonest should have been the one dropped")
+	}
+	for i := 1; i < 4; i++ {
+		if !l.inPenaltyBox(capAddr(i)) {
+			t.Fatalf("address %d lost its lockout; only one slot was needed", i)
+		}
+	}
+	// The new address is tracked: its connect bucket runs out.
+	for i := 0; i < 4; i++ {
+		l.allowConnect(fresh)
+	}
+	if l.allowConnect(fresh) {
+		t.Fatalf("new address is not being limited")
+	}
+}
+
+// New addresses from many goroutines, with the idle sweep running
+// alongside: the cap holds throughout and the counter matches the map.
+// Mostly a -race target.
+func TestIPLimiter_CapConcurrent(t *testing.T) {
+	l, clk := newTestLimiter(t, 5, 30)
+	l.maxEntries, l.evictBatch = 500, 8
+	const workers, perWorker = 8, 2000
+	var (
+		wg      sync.WaitGroup
+		over    atomic.Int64
+		refused atomic.Int64
+	)
+	stop := make(chan struct{})
+	swept := make(chan struct{})
+	go func() {
+		defer close(swept)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				clk.Advance(time.Millisecond)
+				l.gcOnce()
+			}
+		}
+	}()
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				addr := capAddr(w*perWorker + i)
+				if !l.allowConnect(addr) {
+					refused.Add(1)
+				}
+				l.recordAuthFailure(addr)
+				l.inPenaltyBox(addr)
+				if l.len() > l.maxEntries {
+					over.Add(1)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+	<-swept
+	if n := refused.Load(); n != 0 {
+		t.Fatalf("%d first connects refused", n)
+	}
+	if n := over.Load(); n != 0 {
+		t.Fatalf("entry count seen over the cap %d times", n)
+	}
+	if got, real := l.len(), rangeLen(l); got != real || got > l.maxEntries {
+		t.Fatalf("counter says %d entries, map has %d, cap is %d", got, real, l.maxEntries)
 	}
 }

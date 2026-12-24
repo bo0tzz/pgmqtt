@@ -174,6 +174,11 @@ func New(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, logger *sl
 	limCtx, limCancel := context.WithCancel(ctx)
 	e.iplimitCancel = limCancel
 	e.iplimit = newIPLimiter(limCtx, connectsPerSec, authFailuresPerMin)
+	e.iplimit.onEvict = func(kind string, n int) {
+		if e.metrics != nil {
+			e.metrics.IPLimiterEvictionsTotal.WithLabelValues(kind).Add(float64(n))
+		}
+	}
 	return e, nil
 }
 
