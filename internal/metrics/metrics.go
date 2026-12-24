@@ -12,6 +12,7 @@ package metrics
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"time"
 
@@ -630,7 +631,10 @@ func (m *Metrics) AddGatherer(g prometheus.Gatherer) {
 // extras side so prometheus.Gatherers doesn't fail the whole scrape.
 func (m *Metrics) Handler() http.Handler {
 	g := &dedupeGatherer{primary: m.Reg, extras: m.extraGatherers}
-	return promhttp.HandlerFor(g, promhttp.HandlerOpts{Registry: m.Reg})
+	return promhttp.HandlerFor(g, promhttp.HandlerOpts{
+		Registry:            m.Reg,
+		MaxRequestsInFlight: maxScrapesInFlight,
+	})
 }
 
 // dedupeGatherer merges metric families from primary + extras, taking the
@@ -673,6 +677,38 @@ type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
+// maxScrapesInFlight bounds the /metrics responses being built or written
+// at once; further scrapes get 503. The health endpoints are not counted,
+// so stalled scrapers cannot fail the kubelet's probes.
+const maxScrapesInFlight = 4
+
+// The largest legitimate request is a scrape or probe with a few short
+// headers; net/http's default allows 1 MB per connection.
+const maxHeaderBytes = 16 << 10
+
+// serverLimits bounds how long one connection can hold server memory
+// without making progress.
+type serverLimits struct {
+	// read covers the whole request, body included: no endpoint reads a
+	// body, but net/http waits for a declared one before it reuses or
+	// closes the connection.
+	read time.Duration
+	// write runs from the end of the request headers to the last response
+	// byte. A full /metrics body is ~82 kB before compression, and
+	// Prometheus gives up on a scrape after 10 s by default, so 15 s only
+	// cuts off a client that is not reading.
+	write time.Duration
+	// idle only decides whether a scraper reuses its connection or opens
+	// a new one for the next scrape.
+	idle time.Duration
+}
+
+var defaultServerLimits = serverLimits{
+	read:  5 * time.Second,
+	write: 15 * time.Second,
+	idle:  30 * time.Second,
+}
+
 // Serve starts an HTTP server on addr with /metrics handled. Blocks until
 // ctx is cancelled. Logs are intentionally minimal — the caller wraps.
 //
@@ -682,6 +718,14 @@ type Pinger interface {
 // healthy peers instead of stalling on a dead listener that still
 // accepts TCP.
 func (m *Metrics) Serve(ctx context.Context, addr string, pool Pinger) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return serve(ctx, ln, m.mux(pool), defaultServerLimits)
+}
+
+func (m *Metrics) mux(pool Pinger) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", m.Handler())
 	mux.HandleFunc("/healthz/live", func(w http.ResponseWriter, _ *http.Request) {
@@ -707,10 +751,17 @@ func (m *Metrics) Serve(ctx context.Context, addr string, pool Pinger) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	return mux
+}
+
+func serve(ctx context.Context, ln net.Listener, h http.Handler, lim serverLimits) error {
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+		Handler:           h,
+		ReadHeaderTimeout: lim.read,
+		ReadTimeout:       lim.read,
+		WriteTimeout:      lim.write,
+		IdleTimeout:       lim.idle,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 	go func() {
 		<-ctx.Done()
@@ -718,5 +769,5 @@ func (m *Metrics) Serve(ctx context.Context, addr string, pool Pinger) error {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	return srv.ListenAndServe()
+	return srv.Serve(ln)
 }
