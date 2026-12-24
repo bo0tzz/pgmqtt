@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -39,6 +40,8 @@ import (
 const (
 	finalizerName     = "pgmqtt.io/user"
 	credentialsSuffix = "-mqtt-credentials"
+
+	secretVersionPrefix = "2/"
 )
 
 // UserReconciler reconciles User objects into rows in the users table and
@@ -288,9 +291,17 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	//
 	// Requiring ObservedUsername == username means a rename always writes
 	// the row under the new name.
+	//
+	// The status fields identify the Secret, not which of its keys was read,
+	// so they only count for the generation they were recorded at. Ready
+	// must be True as well: a failed pass records its condition at the new
+	// generation without having written the row.
 	version := secretVersion(secret)
 	owned := row != nil && row.owner != nil && *row.owner == me
+	ready := meta.FindStatusCondition(user.Status.Conditions, "Ready")
 	settled := owned && version != "" &&
+		ready != nil && ready.Status == metav1.ConditionTrue &&
+		ready.ObservedGeneration == user.Generation &&
 		user.Status.ObservedUsername == username &&
 		user.Status.ObservedSecretVersion == version &&
 		user.Status.CredentialsSecretRef != nil &&
@@ -367,11 +378,16 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 // secretVersion identifies one revision of a Secret object. Two reads that
 // return the same value saw the same content; nothing about the content can
 // be derived from it.
+//
+// The prefix sets it apart from the bare uid/resourceVersion of 0.3.0, which
+// could record Ready=True over a row it had not checked against a changed
+// passwordSecretRef.key. A status written then never matches, so its row is
+// compared once.
 func secretVersion(secret *corev1.Secret) string {
 	if secret.ResourceVersion == "" {
 		return ""
 	}
-	return string(secret.UID) + "/" + secret.ResourceVersion
+	return secretVersionPrefix + string(secret.UID) + "/" + secret.ResourceVersion
 }
 
 // patchStatus writes the status changes made to user since before was
@@ -852,7 +868,6 @@ func setReady(user *pgmqttv1alpha1.User, ready bool, reason, msg string) {
 	// the staleness and `--for=condition=Ready=true` works as expected.
 	cond := metav1.Condition{
 		Type:               "Ready",
-		LastTransitionTime: metav1.Now(),
 		Reason:             reason,
 		Message:            msg,
 		ObservedGeneration: user.Generation,
@@ -862,15 +877,5 @@ func setReady(user *pgmqttv1alpha1.User, ready bool, reason, msg string) {
 	} else {
 		cond.Status = metav1.ConditionFalse
 	}
-	for i, c := range user.Status.Conditions {
-		if c.Type == "Ready" {
-			if c.Status == cond.Status && c.Reason == cond.Reason &&
-				c.Message == cond.Message && c.ObservedGeneration == cond.ObservedGeneration {
-				return
-			}
-			user.Status.Conditions[i] = cond
-			return
-		}
-	}
-	user.Status.Conditions = append(user.Status.Conditions, cond)
+	meta.SetStatusCondition(&user.Status.Conditions, cond)
 }

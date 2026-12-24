@@ -26,6 +26,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
@@ -447,4 +448,56 @@ func TestAPIServer_TwoReleasesSideBySide(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestAPIServer_KeySwitch changes spec.passwordSecretRef.key on a settled
+// User. Neither the Secret nor anything the status records about it
+// changes, only metadata.generation, which a fake client does not raise.
+func TestAPIServer_KeySwitch(t *testing.T) {
+	api := startAPIServer(t)
+	api.installCRD(t)
+	api.namespace(t, "keyswitch")
+	op := api.startOperator(t, Options{LeaderElectionID: "keyswitch", WatchNamespaces: []string{"keyswitch"}})
+	ctx := context.Background()
+
+	if err := api.cli.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "keyswitch", Name: "creds"},
+		Data:       map[string][]byte{"old": []byte("old-pw"), "new": []byte("new-pw")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	api.createUser(t, "keyswitch", "u", pgmqttv1alpha1.UserSpec{PasswordSecretRef: &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "creds"}, Key: "old"}})
+
+	key := types.NamespacedName{Namespace: "keyswitch", Name: "u"}
+	settledOn := func(password string) error {
+		var u pgmqttv1alpha1.User
+		if err := api.cli.Get(ctx, key, &u); err != nil {
+			return err
+		}
+		c := meta.FindStatusCondition(u.Status.Conditions, "Ready")
+		if c == nil || c.Status != metav1.ConditionTrue || c.ObservedGeneration != u.Generation {
+			return fmt.Errorf("not Ready at generation %d: %+v", u.Generation, c)
+		}
+		var hash string
+		if err := op.pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE username='u'`).Scan(&hash); err != nil {
+			return fmt.Errorf("users row: %w", err)
+		}
+		if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
+			return fmt.Errorf("row does not verify %q: %w", password, err)
+		}
+		return nil
+	}
+	eventually(t, 60*time.Second, "the User to settle on key old", func() error { return settledOn("old-pw") })
+
+	var u pgmqttv1alpha1.User
+	if err := api.cli.Get(ctx, key, &u); err != nil {
+		t.Fatal(err)
+	}
+	before := u.DeepCopy()
+	u.Spec.PasswordSecretRef.Key = "new"
+	if err := api.cli.Patch(ctx, &u, client.MergeFrom(before)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 30*time.Second, "the row to hold the password under key new", func() error { return settledOn("new-pw") })
 }
