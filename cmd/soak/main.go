@@ -30,6 +30,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -566,6 +567,10 @@ func runPublisherPipelined(ctx context.Context, broker, clientID, user, pass, to
 				_ = c.Close()
 				break writer
 			}
+			if faultEvery > 0 && replayIdx >= len(replay) && seqToSend%(10*faultEvery) == 10*faultEvery-1 {
+				_ = c.Close()
+				break writer
+			}
 		}
 		<-stop
 		if exit {
@@ -623,6 +628,11 @@ func connectWithBackoffV5(ctx context.Context, broker, clientID, user, pass stri
 		return c, r, sessionPresent, nil
 	}
 }
+
+// faultEvery makes each subscriber drop its connection instead of
+// acknowledging every Nth PUBLISH, and each pipelined publisher drop its
+// connection after every 10×Nth. Probe only.
+var faultEvery = func() int64 { n, _ := strconv.ParseInt(os.Getenv("SOAK_FAULT_EVERY"), 10, 64); return n }()
 
 const (
 	subscribeTimeout = 30 * time.Second
@@ -685,6 +695,8 @@ func runSubscriber(ctx context.Context, broker, clientID, user, pass, topic stri
 // Returns when the connection drops (caller will reconnect) or ctx ends.
 func readSubscriber(ctx context.Context, c net.Conn, r *mqttwire.Reader, clientID string,
 	qos byte, resumed bool, pendingRel map[uint16]bool, stats *subLedger, subscribed chan<- struct{}) {
+	var got int64
+	fault := func() bool { got++; return faultEvery > 0 && got%faultEvery == 0 }
 	lastWrite := time.Now()
 	write := func(pk *packets.Packet) {
 		pk.ProtocolVersion = mqttwire.ProtocolMQTT5
@@ -734,15 +746,24 @@ func readSubscriber(ctx context.Context, c net.Conn, r *mqttwire.Reader, clientI
 				stats.record(pubID, seq, false)
 			case 1:
 				stats.record(pubID, seq, resumed && pk.FixedHeader.Dup)
+				if fault() {
+					return
+				}
 				write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Puback}, PacketID: pk.PacketID})
 			case 2:
 				if !pendingRel[pk.PacketID] {
 					pendingRel[pk.PacketID] = true
 					stats.record(pubID, seq, resumed && pk.FixedHeader.Dup)
 				}
+				if fault() {
+					return
+				}
 				write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrec}, PacketID: pk.PacketID})
 			}
 		case packets.Pubrel:
+			if fault() {
+				return
+			}
 			delete(pendingRel, pk.PacketID)
 			write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubcomp}, PacketID: pk.PacketID})
 		case packets.Disconnect:
