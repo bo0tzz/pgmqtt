@@ -371,7 +371,7 @@ func runPublisher(ctx context.Context, broker, clientID, user, pass, topic strin
 				// (e.g. DISCONNECT 0x8B during graceful shutdown) that
 				// would otherwise be silently mis-counted as PUBACK and
 				// produce false-positive "published" counts.
-				if ack.FixedHeader.Type != packets.Puback || ack.PacketID != pid {
+				if ack.FixedHeader.Type != packets.Puback || ack.PacketID != pid || ack.ReasonCode >= 0x80 {
 					log.Printf("publish: got type=%d pid=%d (want PUBACK pid=%d) for seq=%d — reconnecting",
 						ack.FixedHeader.Type, ack.PacketID, pid, seq)
 					_ = c.Close()
@@ -481,7 +481,7 @@ func runPublisherPipelined(ctx context.Context, broker, clientID, user, pass, to
 				ackedSeq, known := outstanding[ack.PacketID]
 				delete(outstanding, ack.PacketID)
 				outstandingMu.Unlock()
-				if known {
+				if known && ack.ReasonCode < 0x80 {
 					ledger.ack(ackedSeq)
 					published.Add(1)
 				}

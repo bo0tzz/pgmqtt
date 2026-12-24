@@ -94,7 +94,7 @@ func TestADuplicateDoesNotHideALoss(t *testing.T) {
 }
 
 func TestUnexplainedDuplicateFails(t *testing.T) {
-	for _, qos := range []int{1, 2} {
+	for _, qos := range []int{0, 1, 2} {
 		p, s := run(100)
 		s.Seen[0][10] = seqCount{Fresh: 2}
 		wantFail(t, judgeOne(qos, p, s), "duplicates")
@@ -158,6 +158,16 @@ func TestQoS0ToleratesLossDownToTheThreshold(t *testing.T) {
 	wantPass(t, judgeOne(0, p, s))
 	delete(s.Seen[0], 5)
 	wantFail(t, judgeOne(0, p, s), "under 95%")
+}
+
+func TestQoS0ThresholdIsPerSubscriber(t *testing.T) {
+	p, full := run(100)
+	_, short := run(100)
+	for seq := int64(0); seq < 10; seq++ {
+		delete(short.Seen[0], seq)
+	}
+	v := judge(0, []pubRecord{p}, []subRecord{full, full, short}, 95)
+	wantFail(t, v, "subscriber 2 received 90")
 }
 
 func TestDeliveryAtAnotherQoSFails(t *testing.T) {

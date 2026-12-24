@@ -153,8 +153,8 @@ type verdict struct {
 }
 
 // judge decides a run from what the publishers and subscribers recorded.
-// minQoS0Pct is the share of sent×subscribers that a QoS 0 run must
-// deliver.
+// minQoS0Pct is the share of what was published that each subscriber of
+// a QoS 0 run must receive.
 func judge(qos int, pubs []pubRecord, subs []subRecord, minQoS0Pct int) verdict {
 	v := verdict{SubReports: make([]subReport, len(subs))}
 	for _, p := range pubs {
@@ -163,7 +163,6 @@ func judge(qos int, pubs []pubRecord, subs []subRecord, minQoS0Pct int) verdict 
 		v.Unacked += int64(len(p.Sends)) - acked
 	}
 
-	var received int64
 	for i, s := range subs {
 		r := subReport{Reconnects: s.Reconnects, SessionsLost: s.SessionsLost, WrongQoS: s.WrongQoS}
 		for pubID, p := range pubs {
@@ -202,13 +201,15 @@ func judge(qos int, pubs []pubRecord, subs []subRecord, minQoS0Pct int) verdict 
 				}
 			}
 		}
-		received += r.Received
 		v.TotalLost += r.Lost
 		v.TotalDups += r.Dups
 		v.SubReports[i] = r
 
 		if r.Unknown > 0 {
 			v.Failures = append(v.Failures, fmt.Sprintf("subscriber %d got %d messages no publisher of this run sent", i, r.Unknown))
+		}
+		if qos == 0 && r.Received*100 < v.Published*int64(minQoS0Pct) {
+			v.Failures = append(v.Failures, fmt.Sprintf("subscriber %d received %d, under %d%% of %d", i, r.Received, minQoS0Pct, v.Published))
 		}
 		if r.WrongQoS > 0 {
 			v.Failures = append(v.Failures, fmt.Sprintf("subscriber %d got %d messages at another QoS than %d", i, r.WrongQoS, qos))
@@ -218,15 +219,11 @@ func judge(qos int, pubs []pubRecord, subs []subRecord, minQoS0Pct int) verdict 
 	if v.Published == 0 {
 		v.Failures = append(v.Failures, "nothing was published")
 	}
-	if qos >= 1 {
-		if v.TotalLost > 0 {
-			v.Failures = append(v.Failures, fmt.Sprintf("%d acknowledged publishes were not delivered", v.TotalLost))
-		}
-		if v.TotalDups > 0 {
-			v.Failures = append(v.Failures, fmt.Sprintf("%d duplicates that no reconnect or publisher resend explains", v.TotalDups))
-		}
-	} else if expected := v.Published * int64(len(subs)); received*100 < expected*int64(minQoS0Pct) {
-		v.Failures = append(v.Failures, fmt.Sprintf("received %d, under %d%% of %d", received, minQoS0Pct, expected))
+	if qos >= 1 && v.TotalLost > 0 {
+		v.Failures = append(v.Failures, fmt.Sprintf("%d acknowledged publishes were not delivered", v.TotalLost))
+	}
+	if v.TotalDups > 0 {
+		v.Failures = append(v.Failures, fmt.Sprintf("%d duplicates that no reconnect or publisher resend explains", v.TotalDups))
 	}
 
 	v.Verdict = "pass"
