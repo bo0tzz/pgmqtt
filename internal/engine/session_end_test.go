@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mochi-mqtt/server/v2/packets"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/bo0tzz/pgmqtt/internal/engine/enginetest"
 )
@@ -18,6 +19,7 @@ type sessionSnapshot struct {
 	willTopic *string
 	fireIn    *float64 // seconds until will_fire_at
 	expiresIn *float64 // seconds until session_expires_at
+	retryIn   *float64 // seconds until will_retry_at
 }
 
 func snapshotSession(t *testing.T, mh *enginetest.MultiHarness, clientID string) sessionSnapshot {
@@ -26,9 +28,10 @@ func snapshotSession(t *testing.T, mh *enginetest.MultiHarness, clientID string)
 	err := mh.Pool.QueryRow(context.Background(), `
 		SELECT connected, broker_id, will_topic,
 		       extract(epoch FROM will_fire_at - now())::float8,
-		       extract(epoch FROM session_expires_at - now())::float8
+		       extract(epoch FROM session_expires_at - now())::float8,
+		       extract(epoch FROM will_retry_at - now())::float8
 		  FROM sessions WHERE client_id=$1
-	`, clientID).Scan(&s.connected, &s.brokerID, &s.willTopic, &s.fireIn, &s.expiresIn)
+	`, clientID).Scan(&s.connected, &s.brokerID, &s.willTopic, &s.fireIn, &s.expiresIn, &s.retryIn)
 	if err != nil {
 		if err.Error() == "no rows in result set" {
 			return s
@@ -255,69 +258,226 @@ func failPublishesTo(t *testing.T, mh *enginetest.MultiHarness, topic string) (h
 	}
 }
 
-// TestFailedWillPublishKeepsTheWill: a will that could not be published
-// must still be there to publish later. It used to be cleared regardless,
-// on every path, and the session was marked ended around it.
+// TestFailedWillPublishKeepsTheWill: a will that cannot be published is
+// kept until it can be, and does not keep its session alive meanwhile.
+// The will used to be cleared regardless; then the session stayed owned
+// and connected for as long as the publish failed, subscriptions and all.
 func TestFailedWillPublishKeepsTheWill(t *testing.T) {
 	t.Parallel()
 	mh := enginetest.NewMultiHarness(t, 1, nil)
 	pod := mh.Pods[0]
 	ctx := context.Background()
-	heal := failPublishesTo(t, mh, "fail/state")
+	m := pod.Engine.Metrics()
+	const topic = "fail/state"
 
-	// On disconnect.
-	c := pod.Connect(t, "fail-now", withRetainedWill("fail/state"), withExpiry(3600))
-	c.Kill()
-	// Due, from an earlier disconnect.
-	if _, err := mh.Pool.Exec(ctx, `
-		INSERT INTO sessions(client_id, connected, protocol_version, clean_start, expiry_interval,
-		    will_topic, will_payload, will_qos, will_retain, will_delay, will_fire_at)
-		VALUES ('fail-due', false, 5, false, 3600, 'fail/state', 'offline', 1, true, 1,
-		        now() - interval '1 second')
-	`); err != nil {
-		t.Fatalf("seed due will: %v", err)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := mh.Pool.Exec(ctx, query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	fireDueWills := func() int {
+		t.Helper()
+		fired, err := pod.Engine.FireDueWills(ctx)
+		if err != nil {
+			t.Fatalf("FireDueWills: %v", err)
+		}
+		return fired
+	}
+	failures := func() float64 { return testutil.ToFloat64(m.WillPublishFailedTotal) }
+	overdue := func() int64 {
+		t.Helper()
+		n, err := pod.Engine.OverdueWills(ctx)
+		if err != nil {
+			t.Fatalf("OverdueWills: %v", err)
+		}
+		return n
 	}
 
-	// Give the disconnect time to be handled, then try the due will.
-	time.Sleep(500 * time.Millisecond)
-	if _, err := pod.Engine.FireDueWills(ctx); err != nil {
-		t.Fatalf("FireDueWills: %v", err)
+	watch := pod.Connect(t, "watch")
+	defer watch.Close()
+	watch.Subscribe(t, topic, 0)
+
+	heal := failPublishesTo(t, mh, topic)
+
+	clean := pod.Connect(t, "clean", withRetainedWill(topic))
+	clean.Subscribe(t, "sub/clean", 1)
+	// A QoS 2 PUBLISH left without its PUBREL, for a row in inbound_qos2.
+	if err := clean.WritePacket(&packets.Packet{
+		FixedHeader:     packets.FixedHeader{Type: packets.Publish, Qos: 2},
+		ProtocolVersion: 5,
+		TopicName:       "q2/clean",
+		Payload:         []byte("x"),
+		PacketID:        7,
+	}); err != nil {
+		t.Fatalf("publish qos 2: %v", err)
+	}
+	if pk := clean.Read(t, 2*time.Second); pk.FixedHeader.Type != packets.Pubrec {
+		t.Fatalf("expected PUBREC, got type %d", pk.FixedHeader.Type)
+	}
+	v5 := pod.Connect(t, "v5", withRetainedWill(topic), withExpiry(3600))
+	v5.Subscribe(t, "sub/v5", 1)
+	v3 := pod.Connect(t, "v3", withRetainedWill(topic), v311,
+		func(p *packets.Packet) { p.Connect.Clean = false })
+	v3.Subscribe(t, "sub/v3", 1)
+	if n := countRows(t, mh, `SELECT count(*) FROM inbound_qos2 WHERE client_id='clean'`); n != 1 {
+		t.Fatalf("inbound_qos2 rows for the clean session before it ends: %d", n)
 	}
 
-	if s := snapshotSession(t, mh, "fail-now"); !s.connected || s.brokerID == nil || s.willTopic == nil {
-		t.Errorf("after a failed will publish the session was ended anyway: %+v", s)
+	clean.Kill()
+	v5.Kill()
+	v3.Kill()
+	deadline := time.Now().Add(10 * time.Second)
+	for countRows(t, mh, `SELECT count(*) FROM sessions WHERE connected AND client_id <> 'watch'`) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("sessions whose will cannot be published were not ended")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	if s := snapshotSession(t, mh, "fail-due"); s.willTopic == nil || s.fireIn == nil {
-		t.Errorf("a due will that failed to publish was cleared: %+v", s)
+
+	exec(`INSERT INTO sessions(client_id, broker_id, connected, protocol_version, clean_start,
+	          expiry_interval, will_topic, will_payload, will_qos, will_retain, last_seen)
+	      VALUES ('orphan', $1, true, 5, true, 0, $2, 'offline', 1, true, now() - interval '1 hour')`,
+		pod.BrokerID, topic)
+	if err := pod.Engine.EndOrphanedSessionsForTest(ctx); err != nil {
+		t.Fatalf("orphan sweep: %v", err)
 	}
-	if got := retainedPayload(t, mh, "fail/state"); got != "" {
+	deadBroker := uuid.New()
+	exec(`INSERT INTO sessions(client_id, broker_id, connected, protocol_version, clean_start,
+	          expiry_interval, will_topic, will_payload, will_qos, will_retain)
+	      VALUES ('dead', $1, true, 5, false, 3600, $2, 'offline', 1, true)`, deadBroker, topic)
+	if ended, err := pod.Engine.EndSessionsOfBroker(ctx, deadBroker); err != nil || ended != 1 {
+		t.Fatalf("EndSessionsOfBroker: ended=%d err=%v", ended, err)
+	}
+
+	type want struct {
+		id            string
+		expires       func(*float64) bool
+		subscriptions int
+	}
+	now := func(in *float64) bool { return in != nil && *in <= 0 }
+	inAnHour := func(in *float64) bool { return near(in, 3600, 30) }
+	never := func(in *float64) bool { return in == nil }
+	sessions := []want{
+		{"clean", now, 0},
+		{"v5", inAnHour, 1},
+		{"v3", never, 1},
+		{"orphan", now, 0},
+		{"dead", inAnHour, 0},
+	}
+	for _, w := range sessions {
+		s := snapshotSession(t, mh, w.id)
+		if !s.exists || s.connected || s.brokerID != nil {
+			t.Errorf("%s: session not ended on the first attempt: %+v", w.id, s)
+		}
+		if s.willTopic == nil || s.fireIn == nil || *s.fireIn > 0 {
+			t.Errorf("%s: will not kept as due: %+v", w.id, s)
+		}
+		if s.retryIn != nil {
+			t.Errorf("%s: first retry held back by %.1fs", w.id, *s.retryIn)
+		}
+		if !w.expires(s.expiresIn) {
+			t.Errorf("%s: wrong session expiry: %+v", w.id, s.expiresIn)
+		}
+		if n := countRows(t, mh, `SELECT count(*) FROM subscriptions WHERE client_id=$1`, w.id); n != w.subscriptions {
+			t.Errorf("%s: %d subscriptions, want %d", w.id, n, w.subscriptions)
+		}
+	}
+	if n := countRows(t, mh, `SELECT count(*) FROM inbound_qos2 WHERE client_id='clean'`); n != 0 {
+		t.Errorf("inbound_qos2 rows kept for a session that ended: %d", n)
+	}
+	if got := failures(); got != 5 {
+		t.Errorf("failed will publishes counted: %v, want 5", got)
+	}
+	if got := overdue(); got != 0 {
+		t.Errorf("wills overdue right after they became due: %v", got)
+	}
+
+	// A session that ended holding its will still ends for good, and one
+	// that goes on still collects messages.
+	watch.Publish(t, "sub/v5", []byte("queued"), 1, false)
+	watch.Publish(t, "sub/clean", []byte("dropped"), 1, false)
+	if n := countRows(t, mh, `SELECT count(*) FROM deliveries WHERE client_id='v5'`); n != 1 {
+		t.Errorf("deliveries queued for the persistent session: %d, want 1", n)
+	}
+	if n := countRows(t, mh, `SELECT count(*) FROM deliveries WHERE client_id='clean'`); n != 0 {
+		t.Errorf("deliveries queued for the ended session: %d, want 0", n)
+	}
+
+	retryWaits := func(wantSeconds float64) {
+		t.Helper()
+		for _, w := range sessions {
+			if s := snapshotSession(t, mh, w.id); s.willTopic == nil || !near(s.retryIn, wantSeconds, 0.9) {
+				t.Errorf("%s: retry in %v s, want about %v (will %v)", w.id, deref(s.retryIn), wantSeconds, s.willTopic)
+			}
+		}
+	}
+	if fired := fireDueWills(); fired != 0 {
+		t.Fatalf("published %d wills while publishing fails", fired)
+	}
+	if got := failures(); got != 10 {
+		t.Errorf("failed will publishes counted after one retry: %v, want 10", got)
+	}
+	retryWaits(1)
+	fireDueWills()
+	if got := failures(); got != 10 {
+		t.Errorf("a will was retried before its time: %v failures, want 10", got)
+	}
+
+	exec(`UPDATE sessions SET will_fire_at = now() - interval '40 seconds', will_retry_at = now()
+	       WHERE will_topic IS NOT NULL`)
+	if got := overdue(); got != 5 {
+		t.Errorf("wills overdue: %v, want 5", got)
+	}
+	fireDueWills()
+	retryWaits(40)
+	exec(`UPDATE sessions SET will_fire_at = now() - interval '1 hour', will_retry_at = now()
+	       WHERE will_topic IS NOT NULL`)
+	fireDueWills()
+	retryWaits(60)
+	if got := failures(); got != 20 {
+		t.Errorf("failed will publishes counted: %v, want 20", got)
+	}
+	if got := retainedPayload(t, mh, topic); got != "" {
 		t.Fatalf("publish was supposed to fail, but the will is retained: %q", got)
 	}
 
 	heal()
-	if _, err := mh.Pool.Exec(ctx,
-		`UPDATE sessions SET last_seen = now() - interval '1 hour' WHERE client_id='fail-now'`); err != nil {
-		t.Fatalf("backdate: %v", err)
+	if fired := fireDueWills(); fired != 0 {
+		t.Errorf("%d wills retried before their time", fired)
 	}
-	if err := pod.Engine.EndOrphanedSessionsForTest(ctx); err != nil {
-		t.Fatalf("sweep: %v", err)
+	exec(`UPDATE sessions SET will_retry_at = now() WHERE will_topic IS NOT NULL`)
+	if fired := fireDueWills(); fired != 5 {
+		t.Errorf("wills published once publishing worked again: %d, want 5", fired)
 	}
-	if got := retainedPayload(t, mh, "fail/state"); got != "offline" {
-		t.Errorf("will not published once publishing worked again: %q", got)
+	for i := 0; i < 5; i++ {
+		pk := watch.Read(t, 5*time.Second)
+		if pk.FixedHeader.Type != packets.Publish || pk.TopicName != topic || string(pk.Payload) != "offline" {
+			t.Fatalf("will %d: got type %d on %q: %q", i+1, pk.FixedHeader.Type, pk.TopicName, pk.Payload)
+		}
 	}
-	if s := snapshotSession(t, mh, "fail-now"); s.connected || s.willTopic != nil {
-		t.Errorf("session not ended on retry: %+v", s)
+	if pk := watch.TryRead(300 * time.Millisecond); pk != nil {
+		t.Errorf("a will was published twice: type %d on %q", pk.FixedHeader.Type, pk.TopicName)
 	}
-	if _, err := mh.Pool.Exec(ctx, `DELETE FROM retained WHERE topic='fail/state'`); err != nil {
-		t.Fatalf("clear retained: %v", err)
+	if got := overdue(); got != 0 {
+		t.Errorf("wills overdue after they were published: %v", got)
 	}
-	fired, err := pod.Engine.FireDueWills(ctx)
-	if err != nil || fired != 1 {
-		t.Fatalf("FireDueWills on retry: fired=%d err=%v", fired, err)
+	for _, w := range sessions {
+		s := snapshotSession(t, mh, w.id)
+		if !s.exists || s.connected || s.willTopic != nil || s.fireIn != nil || s.retryIn != nil {
+			t.Errorf("%s: will not cleared once published: %+v", w.id, s)
+		}
+		if !w.expires(s.expiresIn) {
+			t.Errorf("%s: publishing the will changed the session's expiry: %+v", w.id, s.expiresIn)
+		}
 	}
-	if got := retainedPayload(t, mh, "fail/state"); got != "offline" {
-		t.Errorf("due will not published on retry: %q", got)
+}
+
+func deref(f *float64) any {
+	if f == nil {
+		return nil
 	}
+	return *f
 }
 
 // TestDueWillNotFiredForReconnectedClient: once a client is back, a will
