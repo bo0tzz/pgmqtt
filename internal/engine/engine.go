@@ -91,6 +91,8 @@ type Engine struct {
 	// transaction and its registration, with the client id. Tests only.
 	afterOwnership func(clientID string)
 
+	grillFault grillFaultFunc
+
 	connectLocksMu sync.Mutex
 	connectLocks   map[string]*connectLock
 

@@ -417,6 +417,9 @@ func (c *Conn) claimInflight(ctx context.Context, deliveryID int64, pk *packets.
 	dur := time.Since(start)
 	c.eng.metrics.ObserveDeliveryStage("alloc", dur)
 	c.eng.logSlowStage("delivery", "alloc", dur, "client", c.clientID, "delivery_id", deliveryID)
+	if err == nil {
+		err = c.eng.grillFaultAt("claim-reply", c.clientID)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -491,6 +494,9 @@ func (c *Conn) applyTopicAlias(pk *packets.Packet) {
 // Each takes its Receive Maximum slot again. Runs once, after CONNACK and
 // before the sender starts on the queued backlog.
 func (c *Conn) resumeInflight(ctx context.Context) error {
+	if err := c.eng.grillFaultAt("resume", c.clientID); err != nil {
+		return err
+	}
 	rows, err := c.eng.pool.Query(ctx, `
 		SELECT d.id, d.qos, d.state, d.packet_id, d.retained,
 		       m.topic, m.payload, m.properties, m.retain, m.expires_at, m.created_at,
