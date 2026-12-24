@@ -158,6 +158,63 @@ Most knobs have sensible defaults. The ones you may want to set:
 The full list is in `internal/config/config.go`; chart values are
 documented inline in `deploy/helm/pgmqtt/values.yaml`.
 
+## Upgrading
+
+A broker applies its migrations when it starts, so a rolling upgrade
+has old and new Pods on the new schema for a while. Usually that is
+safe. One migration is not:
+
+**`0023_topic_hash_keys`** (the first release after 0.3.0) keys
+`subscriptions` and `retained` on a SHA-256 of the filter or topic
+(`filter_hash`, `topic_hash`, stored generated columns) instead of its
+text, so that topics of any length MQTT allows can be stored.
+
+- **During the rollout**, a Pod of the previous version fails every
+  SUBSCRIBE that stores a subscription and every retained PUBLISH with
+  a payload, and closes that connection. Clients that reconnect to a
+  new Pod work. An old Pod cannot publish a retained will with a
+  payload either. Such a will stays pending and a new Pod publishes it
+  after the old one is gone, but only if the client has not reconnected
+  first: a reconnect replaces the will, and subscribers never see the
+  one that was owed. This lasts from the moment the first new Pod has
+  started until the last old Pod is gone. To avoid it, scale the
+  Deployment to zero before you upgrade.
+- The migration takes an exclusive lock on both tables and rewrites
+  them. That takes about as long as copying the two tables, plus the
+  wait for the lock. A broker migrates before it listens, so with
+  large tables raise the chart's `probes.startup` budget (150 s by
+  default) first, or the Pod is killed and the migration starts over.
+- **Rolling back** to the previous version needs the old keys put back
+  by hand, with all brokers stopped. It fails if a topic or filter
+  that is too long for the old keys has been stored since; delete
+  those rows first.
+
+  ```sql
+  BEGIN;
+  ALTER TABLE retained DROP CONSTRAINT retained_pkey, DROP COLUMN topic_hash,
+      ADD PRIMARY KEY (topic);
+  ALTER TABLE subscriptions DROP CONSTRAINT subscriptions_pkey, DROP COLUMN filter_hash,
+      ADD PRIMARY KEY (client_id, topic_filter);
+  DROP FUNCTION mqtt_topic_hash(text);
+  DELETE FROM schema_migrations WHERE version = '0023_topic_hash_keys';
+  COMMIT;
+  ```
+- **Logical replication.** The primary key, which is the replica
+  identity, is now a generated column, and Postgres rejects every
+  UPDATE and DELETE on a published table whose replica identity is not
+  published. If a publication covers either table, change it **before**
+  you upgrade, or the new brokers fail too (Postgres 18):
+
+  ```sql
+  ALTER PUBLICATION <name> SET (publish_generated_columns = stored);
+  ```
+
+  A publication with a column list for either table also has to list
+  the new column, which exists only after the migration. Add it
+  (`topic_hash`, `filter_hash`) before you let clients connect again.
+  Logical replication does not carry the migration to a subscriber;
+  keeping its tables compatible with the new stream is up to you.
+
 ## Development
 
 ```bash

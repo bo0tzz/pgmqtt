@@ -34,7 +34,7 @@ func (c *Conn) handlePublish(ctx context.Context, pk *packets.Packet) error {
 	defer func() {
 		dur := time.Since(startTotal)
 		c.eng.metrics.ObservePublishStage("total", dur)
-		c.eng.logSlowStage("publish", "total", dur, "client", c.clientID, "topic", pk.TopicName, "qos", pk.FixedHeader.Qos)
+		c.eng.logSlowStage("publish", "total", dur, "client", c.clientID, "topic", logTopic(pk.TopicName), "qos", pk.FixedHeader.Qos)
 	}()
 	if err := mqttwire.ValidateTopicName(pk.TopicName); err != nil {
 		return err
@@ -165,7 +165,7 @@ func (c *Conn) handlePublish(ctx context.Context, pk *packets.Packet) error {
 		c.eng.metrics.PublishesTotal.WithLabelValues(strconv.Itoa(int(pk.FixedHeader.Qos))).Inc()
 	}
 	if c.eng.logger.Enabled(ctx, slog.LevelDebug) {
-		c.eng.logger.Debug("publish", "client", c.clientID, "topic", pk.TopicName,
+		c.eng.logger.Debug("publish", "client", c.clientID, "topic", logTopic(pk.TopicName),
 			"qos", pk.FixedHeader.Qos, "msg", res.MessageID,
 			"brokers", len(res.BrokerIDs), "broker_ids", res.BrokerIDs,
 			"overflow", len(res.OverflowClients))
@@ -300,7 +300,7 @@ func (e *Engine) publishCore(ctx context.Context, p publishCore) (publishResult,
 	tx, err := e.beginTxTimed(ctx, pgx.TxOptions{})
 	beginDur := time.Since(startBegin)
 	e.metrics.ObservePublishStage("tx_begin", beginDur)
-	e.logSlowStage("publish", "tx_begin", beginDur, "topic", p.Topic)
+	e.logSlowStage("publish", "tx_begin", beginDur, "topic", logTopic(p.Topic))
 	if err != nil {
 		return publishResult{}, err
 	}
@@ -317,7 +317,7 @@ func (e *Engine) publishCore(ctx context.Context, p publishCore) (publishResult,
 	}
 	commitDur := time.Since(startCommit)
 	e.metrics.ObservePublishStage("tx_commit", commitDur)
-	e.logSlowStage("publish", "tx_commit", commitDur, "topic", p.Topic)
+	e.logSlowStage("publish", "tx_commit", commitDur, "topic", logTopic(p.Topic))
 	e.observeOverflow(res)
 	return res, nil
 }
@@ -357,26 +357,33 @@ func (e *Engine) publishTx(ctx context.Context, tx pgx.Tx, p publishCore) (publi
 	if p.Retain {
 		startRetain := time.Now()
 		if len(p.Payload) == 0 {
-			if _, err := tx.Exec(ctx, `DELETE FROM retained WHERE topic=$1`, p.Topic); err != nil {
+			if _, err := tx.Exec(ctx, `DELETE FROM retained WHERE topic_hash=mqtt_topic_hash($1) AND topic=$1`, p.Topic); err != nil {
 				return res, err
 			}
 		} else {
-			if _, err := tx.Exec(ctx, `
+			ct, err := tx.Exec(ctx, `
 				INSERT INTO retained (topic, payload, qos, properties, expires_at, updated_at)
 				VALUES ($1, $2, $3, $4, mqtt_retained_expires_at($4::jsonb), now())
-				ON CONFLICT (topic) DO UPDATE SET
+				ON CONFLICT (topic_hash) DO UPDATE SET
 					payload=EXCLUDED.payload,
 					qos=EXCLUDED.qos,
 					properties=EXCLUDED.properties,
 					expires_at=EXCLUDED.expires_at,
 					updated_at=now()
-			`, p.Topic, p.Payload, p.QoS, jsonOrNil(p.Properties)); err != nil {
+				WHERE retained.topic = EXCLUDED.topic
+			`, p.Topic, p.Payload, p.QoS, jsonOrNil(p.Properties))
+			if err != nil {
 				return res, err
+			}
+			// Only a row with another topic under the same hash is left
+			// untouched, and storing nothing must not pass for success.
+			if ct.RowsAffected() == 0 {
+				return res, errors.New("retained: topic hash collision")
 			}
 		}
 		retainDur := time.Since(startRetain)
 		e.metrics.ObservePublishStage("retain", retainDur)
-		e.logSlowStage("publish", "retain", retainDur, "topic", p.Topic)
+		e.logSlowStage("publish", "retain", retainDur, "topic", logTopic(p.Topic))
 	}
 
 	var publisher any
@@ -398,7 +405,7 @@ func (e *Engine) publishTx(ctx context.Context, tx pgx.Tx, p publishCore) (publi
 	}
 	queryDur := time.Since(startQuery)
 	e.metrics.ObservePublishStage("mqtt_publish_query", queryDur)
-	e.logSlowStage("publish", "mqtt_publish_query", queryDur, "topic", p.Topic, "fanout", delivered)
+	e.logSlowStage("publish", "mqtt_publish_query", queryDur, "topic", logTopic(p.Topic), "fanout", delivered)
 	e.metrics.ObservePublishFanout(delivered)
 
 	// pg_notify INSIDE the publish tx, not after commit. Postgres queues
@@ -420,7 +427,7 @@ func (e *Engine) publishTx(ctx context.Context, tx pgx.Tx, p publishCore) (publi
 		}
 		notifyDur := time.Since(startNotify)
 		e.metrics.ObservePublishStage("notify", notifyDur)
-		e.logSlowStage("publish", "notify", notifyDur, "topic", p.Topic, "peers", len(brokers))
+		e.logSlowStage("publish", "notify", notifyDur, "topic", logTopic(p.Topic), "peers", len(brokers))
 	}
 
 	res.BrokerIDs = brokers

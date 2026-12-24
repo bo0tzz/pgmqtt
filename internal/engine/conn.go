@@ -949,7 +949,7 @@ func (c *Conn) handleUnsubscribe(ctx context.Context, pk *packets.Packet) error 
 			continue
 		}
 		ct, err := tx.Exec(ctx,
-			`DELETE FROM subscriptions WHERE client_id=$1 AND topic_filter=$2`,
+			`DELETE FROM subscriptions WHERE client_id=$1 AND filter_hash=mqtt_topic_hash($2) AND topic_filter=$2`,
 			c.clientID, f.Filter)
 		if err != nil {
 			return err

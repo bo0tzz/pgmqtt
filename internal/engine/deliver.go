@@ -283,7 +283,7 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 		err := c.write(o.pk)
 		writeDur := time.Since(writeStart)
 		c.eng.metrics.ObserveDeliveryStage("write", writeDur)
-		c.eng.logSlowStage("delivery", "write", writeDur, "client", c.clientID, "topic", o.d.topic, "qos", o.d.qos)
+		c.eng.logSlowStage("delivery", "write", writeDur, "client", c.clientID, "topic", logTopic(o.d.topic), "qos", o.d.qos)
 		if err != nil {
 			// write has closed the connection. A QoS>0 row stays
 			// in flight and is resent when the session resumes.
