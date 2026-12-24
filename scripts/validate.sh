@@ -11,6 +11,9 @@
 #
 #   tier1   after every change. Needs Docker: `go test -race` runs the
 #           whole suite, and most of it talks to a Postgres testcontainer.
+#           The operator's envtest tests need kube-apiserver and etcd,
+#           which scripts/envtest-assets.sh downloads on first use
+#           unless KUBEBUILDER_ASSETS already names them.
 #           go vet + go test -race + helm lint + helm template (four value
 #           sets, each strict-parsed with kustomize).
 #
@@ -48,7 +51,8 @@ cd "$ROOT"
 
 # internal/db/dbtest skips database-backed tests when it cannot start its
 # Postgres container. Those are most of the suite, so here a missing
-# container has to fail the tier rather than pass it.
+# container has to fail the tier rather than pass it. The same variable
+# makes the operator's envtest tests fail without KUBEBUILDER_ASSETS.
 export PGMQTT_TEST_REQUIRE_DB=1
 
 # `go install` deposits binaries in $GOPATH/bin which isn't always on PATH.
@@ -121,7 +125,13 @@ OVERALL_START=$(date +%s)
 # ---------- tier1 phases ----------
 
 t1_vet()         { go vet ./...; }
-t1_test_race()   { go test ./... -count=1 -race -timeout 10m; }
+t1_test_race()   { use_envtest; go test ./... -count=1 -race -timeout 10m; }
+
+# Phases run in subshells, so each one that runs the suite calls this.
+use_envtest() {
+    [ -n "${KUBEBUILDER_ASSETS:-}" ] || KUBEBUILDER_ASSETS="$(bash scripts/envtest-assets.sh)"
+    export KUBEBUILDER_ASSETS
+}
 
 # govulncheck — matches the CI `govulncheck (deps)` job. Opt-in via
 # --vulncheck rather than part of tier1: the scan's result changes as new
@@ -150,6 +160,7 @@ t1_helm_template() { bash scripts/helm-check.sh render; }
 
 run_tier1() {
     phase "go vet"           t1_vet
+    phase "envtest binaries" use_envtest
     phase "make test-race"   t1_test_race
     phase "helm lint"        t1_helm_lint
     phase "helm template"    t1_helm_template
@@ -158,6 +169,7 @@ run_tier1() {
 # ---------- tier2 phases ----------
 
 t2_coverage() {
+    use_envtest
     go test ./... -count=1 -coverprofile=coverage.out -covermode=atomic -timeout 10m
     go tool cover -func=coverage.out | tee coverage.txt | tail -5
 }

@@ -5,9 +5,10 @@ package operator
 // client cannot: leader election, informers and what they ask the API
 // server for, discovery, and the CRD's schema.
 //
-// They need the control-plane binaries and are skipped without them:
+// They need the control-plane binaries. Without them they are skipped,
+// or fail where dbtest.Required says a skip would hide them:
 //
-//	KUBEBUILDER_ASSETS=$(setup-envtest use -p path) go test ./internal/operator/ -run APIServer
+//	KUBEBUILDER_ASSETS=$(scripts/envtest-assets.sh) go test ./internal/operator/ -run APIServer
 
 import (
 	"context"
@@ -76,7 +77,11 @@ type apiServer struct {
 func startAPIServer(t *testing.T) *apiServer {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS is not set; this test needs kube-apiserver and etcd (setup-envtest use -p path)")
+		const msg = "KUBEBUILDER_ASSETS is not set; this test needs kube-apiserver and etcd (scripts/envtest-assets.sh prints their path)"
+		if dbtest.Required() {
+			t.Fatal(msg)
+		}
+		t.Skip(msg)
 	}
 	env := &envtest.Environment{}
 	cfg, err := env.Start()
