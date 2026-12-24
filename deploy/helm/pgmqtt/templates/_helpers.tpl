@@ -77,3 +77,11 @@ second leader while old and new Pods overlap.
 {{- define "pgmqtt.leaderElectionID" -}}
 {{- printf "%s-operator" (regexReplaceAll "[^a-z0-9]+$" (include "pgmqtt.fullname" . | trunc 54) "") -}}
 {{- end -}}
+
+{{/*
+The metrics port has its own ClusterIP Service, so that an external
+Service type on the main one does not expose it.
+*/}}
+{{- define "pgmqtt.metricsServiceName" -}}
+{{- printf "%s-metrics" (regexReplaceAll "[^a-z0-9]+$" (include "pgmqtt.fullname" . | trunc 55) "") -}}
+{{- end -}}
