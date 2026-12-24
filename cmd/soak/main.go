@@ -695,13 +695,13 @@ func readSubscriber(ctx context.Context, c net.Conn, r *mqttwire.Reader, clientI
 		if ctx.Err() != nil {
 			return
 		}
+		if time.Since(lastWrite) >= pingAfterIdle {
+			write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pingreq}})
+		}
 		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		pk, err := r.Read()
 		if err != nil {
 			if errIsTimeout(err) {
-				if time.Since(lastWrite) >= pingAfterIdle {
-					write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pingreq}})
-				}
 				continue
 			}
 			if ctx.Err() != nil {
