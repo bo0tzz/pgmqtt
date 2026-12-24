@@ -779,12 +779,12 @@ func (c *Conn) finish(cause error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), endSessionTimeout)
 	defer cancel()
-	ended, err := c.eng.endSession(ctx, c.sessionEnd())
+	end := c.sessionEnd()
+	ended, err := c.eng.endSession(ctx, end)
 	switch {
 	case err != nil:
-		// The row still names this broker with no connection behind it;
-		// endOrphanedSessions picks it up.
-		c.eng.logger.Warn("end session", "client", c.clientID, "err", err)
+		c.eng.keepUnrecordedEnd(end)
+		c.eng.logger.Warn("end session; it will be tried again", "client", c.clientID, "err", err)
 	case !ended:
 		c.eng.logger.Debug("session already taken over or ended", "client", c.clientID)
 	}

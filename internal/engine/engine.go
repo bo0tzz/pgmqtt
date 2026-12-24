@@ -103,6 +103,10 @@ type Engine struct {
 
 	connsMu     sync.RWMutex
 	conns       map[string]*Conn // client_id -> *Conn
+
+	// unrecordedEnds: see keepUnrecordedEnd. Keyed by session token.
+	unrecordedMu   sync.Mutex
+	unrecordedEnds map[uuid.UUID]sessionEnd
 	openConns   atomic.Int64     // accepted-but-not-yet-closed sockets, regardless of CONNECT state
 
 	// Runtime-tunable knobs. Stored as atomics so test setters don't race
@@ -335,6 +339,7 @@ func (e *Engine) runOwnershipSweep(ctx context.Context) {
 			if err := e.sweepOrphanedSockets(ctx); err != nil {
 				e.logger.Warn("ownership sweep", "err", err)
 			}
+			e.recordUnrecordedEnds(ctx)
 			if err := e.endOrphanedSessions(ctx); err != nil {
 				e.logger.Warn("orphaned session sweep", "err", err)
 			}

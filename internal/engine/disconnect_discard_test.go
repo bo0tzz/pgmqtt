@@ -1,0 +1,218 @@
+package engine_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/mochi-mqtt/server/v2/packets"
+
+	"github.com/bo0tzz/pgmqtt/internal/engine/enginetest"
+)
+
+// failSessionEndOf makes every attempt to end clientID's session fail
+// inside Postgres, as an unreachable database would, and returns a func
+// that lets them through again.
+func failSessionEndOf(t *testing.T, mh *enginetest.MultiHarness, clientID string) (heal func()) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := mh.Pool.Exec(ctx, `
+		CREATE FUNCTION test_fail_session_end() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF OLD.client_id = TG_ARGV[0] AND OLD.broker_id IS NOT NULL
+			   AND (TG_OP = 'DELETE' OR NEW.broker_id IS NULL) THEN
+				RAISE EXCEPTION 'injected session end failure';
+			END IF;
+			IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+			RETURN NEW;
+		END $$`); err != nil {
+		t.Fatalf("create function: %v", err)
+	}
+	if _, err := mh.Pool.Exec(ctx,
+		`CREATE TRIGGER test_fail_session_end BEFORE UPDATE OR DELETE ON sessions
+		 FOR EACH ROW EXECUTE FUNCTION test_fail_session_end('`+clientID+`')`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	return func() {
+		t.Helper()
+		if _, err := mh.Pool.Exec(ctx, `DROP TRIGGER test_fail_session_end ON sessions`); err != nil {
+			t.Fatalf("drop trigger: %v", err)
+		}
+	}
+}
+
+// leaveWithFailedSessionEnd has the client send its DISCONNECT while the
+// end of its session cannot be recorded, and returns once the broker has
+// given up on it: the row still names the broker, with no connection.
+func leaveWithFailedSessionEnd(t *testing.T, mh *enginetest.MultiHarness, pod *enginetest.Pod,
+	c *enginetest.TestClient, clientID string, disconnect ...func(*packets.Packet)) {
+	t.Helper()
+	heal := failSessionEndOf(t, mh, clientID)
+	c.Disconnect(t, disconnect...)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := pod.Engine.ConnFor(clientID); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("connection still registered after DISCONNECT")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(500 * time.Millisecond)
+	heal()
+	if s := snapshotSession(t, mh, clientID); !s.exists || s.brokerID == nil {
+		t.Fatalf("the session end was not made to fail: %+v", s)
+	}
+	if _, err := mh.Pool.Exec(context.Background(),
+		`UPDATE sessions SET last_seen = now() - interval '1 hour' WHERE client_id=$1`, clientID); err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+}
+
+func asV311(persistent bool) func(*packets.Packet) {
+	return func(p *packets.Packet) {
+		p.ProtocolVersion = 4
+		p.Connect.Clean = !persistent
+	}
+}
+
+// TestDiscardedWillNotFiredLater: a client that sent a normal DISCONNECT
+// has discarded its will. If the end of its session could not be recorded
+// then, the broker must not publish that will when it records it later.
+func TestDiscardedWillNotFiredLater(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		connect  []func(*packets.Packet)
+		wantGone bool
+	}{
+		{"v5 kept", []func(*packets.Packet){withExpiry(3600)}, false},
+		{"v5 ended", nil, true},
+		{"v3 persistent", []func(*packets.Packet){asV311(true)}, false},
+		{"v3 clean", []func(*packets.Packet){asV311(false)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mh := enginetest.NewMultiHarness(t, 1, nil)
+			pod := mh.Pods[0]
+			c := pod.Connect(t, "leaver", append([]func(*packets.Packet){withRetainedWill("leaver/state")}, tc.connect...)...)
+			leaveWithFailedSessionEnd(t, mh, pod, c, "leaver")
+
+			if err := pod.Engine.EndOrphanedSessionsForTest(context.Background()); err != nil {
+				t.Fatalf("sweep: %v", err)
+			}
+
+			s := snapshotSession(t, mh, "leaver")
+			if s.exists == tc.wantGone || s.brokerID != nil || s.willTopic != nil {
+				t.Errorf("session after the sweep (want gone: %v): %+v", tc.wantGone, s)
+			}
+			if got := retainedPayload(t, mh, "leaver/state"); got != "" {
+				t.Errorf("discarded will was published: retained payload %q", got)
+			}
+		})
+	}
+}
+
+// TestReconnectFindsUnrecordedDisconnect: the client is back before the
+// broker has managed to record how it left. Its CONNECT must find the
+// session as the DISCONNECT left it.
+func TestReconnectFindsUnrecordedDisconnect(t *testing.T) {
+	t.Parallel()
+	t.Run("session ended", func(t *testing.T) {
+		t.Parallel()
+		mh := enginetest.NewMultiHarness(t, 1, nil)
+		pod := mh.Pods[0]
+		c := pod.Connect(t, "leaver", withRetainedWill("leaver/state"), withExpiry(3600))
+		c.Subscribe(t, "leaver/in", 1)
+		leaveWithFailedSessionEnd(t, mh, pod, c, "leaver", func(p *packets.Packet) {
+			p.Properties.SessionExpiryInterval = 0
+			p.Properties.SessionExpiryIntervalFlag = true
+		})
+
+		again := pod.Connect(t, "leaver", withExpiry(3600))
+		defer again.Close()
+		if again.SessionPresent {
+			t.Error("Session Present 1 for a session that ended at DISCONNECT")
+		}
+		if n := countRows(t, mh, `SELECT count(*) FROM subscriptions WHERE client_id='leaver'`); n != 0 {
+			t.Errorf("new session has %d subscriptions of the one that ended", n)
+		}
+		if got := retainedPayload(t, mh, "leaver/state"); got != "" {
+			t.Errorf("discarded will was published: retained payload %q", got)
+		}
+	})
+	t.Run("will asked for", func(t *testing.T) {
+		t.Parallel()
+		mh := enginetest.NewMultiHarness(t, 1, nil)
+		pod := mh.Pods[0]
+		c := pod.Connect(t, "leaver", withRetainedWill("leaver/state"), withExpiry(3600))
+		leaveWithFailedSessionEnd(t, mh, pod, c, "leaver", func(p *packets.Packet) { p.ReasonCode = 0x04 })
+
+		again := pod.Connect(t, "leaver", withExpiry(3600))
+		defer again.Close()
+		if !again.SessionPresent {
+			t.Error("Session Present 0 for a session that had an hour left")
+		}
+		if got := retainedPayload(t, mh, "leaver/state"); got != "offline" {
+			t.Errorf("will asked for with DISCONNECT 0x04 not published: retained payload %q", got)
+		}
+	})
+}
+
+// TestDisconnectWithWillFiredLater: DISCONNECT
+// 0x04 asks for the will, so the later session end has to publish it.
+func TestDisconnectWithWillFiredLater(t *testing.T) {
+	t.Parallel()
+	mh := enginetest.NewMultiHarness(t, 1, nil)
+	pod := mh.Pods[0]
+	c := pod.Connect(t, "leaver", withRetainedWill("leaver/state"), withExpiry(3600))
+	leaveWithFailedSessionEnd(t, mh, pod, c, "leaver", func(p *packets.Packet) { p.ReasonCode = 0x04 })
+
+	if err := pod.Engine.EndOrphanedSessionsForTest(context.Background()); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if got := retainedPayload(t, mh, "leaver/state"); got != "offline" {
+		t.Errorf("will asked for with DISCONNECT 0x04 not published: retained payload %q", got)
+	}
+}
+
+// TestDisconnectExpiryAppliedLater: a Session Expiry
+// Interval given in DISCONNECT replaces the one from CONNECT, also when
+// the session is ended later from its row.
+func TestDisconnectExpiryAppliedLater(t *testing.T) {
+	t.Parallel()
+	setExpiry := func(seconds uint32) func(*packets.Packet) {
+		return func(p *packets.Packet) {
+			p.Properties.SessionExpiryInterval = seconds
+			p.Properties.SessionExpiryIntervalFlag = true
+		}
+	}
+	t.Run("shortened", func(t *testing.T) {
+		t.Parallel()
+		mh := enginetest.NewMultiHarness(t, 1, nil)
+		pod := mh.Pods[0]
+		c := pod.Connect(t, "leaver", withExpiry(3600))
+		leaveWithFailedSessionEnd(t, mh, pod, c, "leaver", setExpiry(60))
+		if err := pod.Engine.EndOrphanedSessionsForTest(context.Background()); err != nil {
+			t.Fatalf("sweep: %v", err)
+		}
+		if s := snapshotSession(t, mh, "leaver"); !s.exists || s.brokerID != nil || !near(s.expiresIn, 60, 30) {
+			t.Errorf("want the session to expire in ~60s, got %+v (expiresIn %v)", s, deref(s.expiresIn))
+		}
+	})
+	t.Run("to zero", func(t *testing.T) {
+		t.Parallel()
+		mh := enginetest.NewMultiHarness(t, 1, nil)
+		pod := mh.Pods[0]
+		c := pod.Connect(t, "leaver", withExpiry(3600))
+		c.Subscribe(t, "leaver/in", 1)
+		leaveWithFailedSessionEnd(t, mh, pod, c, "leaver", setExpiry(0))
+		if err := pod.Engine.EndOrphanedSessionsForTest(context.Background()); err != nil {
+			t.Fatalf("sweep: %v", err)
+		}
+		if s := snapshotSession(t, mh, "leaver"); s.exists {
+			t.Errorf("session ended by DISCONNECT with expiry 0 survives: %+v (expiresIn %v)", s, deref(s.expiresIn))
+		}
+	})
+}

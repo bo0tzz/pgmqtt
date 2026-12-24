@@ -379,11 +379,9 @@ func (e *Engine) EndSessionsOfBroker(ctx context.Context, brokerID uuid.UUID) (i
 // CONNECT writes the row before it registers the Conn.
 const orphanGrace = 2 * connectTimeout
 
-// endOrphanedSessions ends sessions whose row names this broker but that
-// no local connection holds. Such a row is left behind whenever the end
-// of a connection could not be recorded (Postgres was unreachable at that
-// moment), and without this nothing would ever fire its will or let it
-// expire while this broker lives.
+// endOrphanedSessions ends sessions whose row names this broker, that no
+// local connection holds and whose end this broker does not remember
+// owing (keepUnrecordedEnd). It goes by the row, which is all there is.
 func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 	self := e.BrokerID()
 	if self == uuid.Nil {
@@ -404,6 +402,9 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 		if c, ok := e.ConnFor(r.clientID); ok && c.sessionToken == r.token {
 			continue
 		}
+		if e.hasUnrecordedEnd(r.token) {
+			continue
+		}
 		ended, err := e.endSession(ctx, sessionEndFromRow(self, r))
 		if err != nil {
 			e.logger.Warn("end orphaned session", "client", r.clientID, "err", err)
@@ -414,6 +415,77 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// keepUnrecordedEnd remembers the end of a session that could not be
+// recorded, to try again. The row cannot stand in for it: a DISCONNECT
+// may have discarded the will the row still holds [MQTT-3.1.2-10], or
+// changed the Session Expiry Interval, and that is known nowhere else.
+// It is lost with this process, and whoever ends the session then (a
+// peer's reap) goes by the row.
+func (e *Engine) keepUnrecordedEnd(s sessionEnd) {
+	e.unrecordedMu.Lock()
+	defer e.unrecordedMu.Unlock()
+	if e.unrecordedEnds == nil {
+		e.unrecordedEnds = make(map[uuid.UUID]sessionEnd)
+	}
+	e.unrecordedEnds[s.Token] = s
+}
+
+func (e *Engine) hasUnrecordedEnd(token uuid.UUID) bool {
+	e.unrecordedMu.Lock()
+	defer e.unrecordedMu.Unlock()
+	_, ok := e.unrecordedEnds[token]
+	return ok
+}
+
+// recordUnrecordedEnds tries again to end the sessions whose end could
+// not be recorded when their connection closed.
+func (e *Engine) recordUnrecordedEnds(ctx context.Context) {
+	e.unrecordedMu.Lock()
+	pending := make([]sessionEnd, 0, len(e.unrecordedEnds))
+	for _, s := range e.unrecordedEnds {
+		pending = append(pending, s)
+	}
+	e.unrecordedMu.Unlock()
+	for _, s := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		e.recordUnrecordedEnd(ctx, s)
+	}
+}
+
+// recordUnrecordedEndOf does the same for one client, ahead of the sweep.
+func (e *Engine) recordUnrecordedEndOf(ctx context.Context, clientID string) {
+	e.unrecordedMu.Lock()
+	var pending []sessionEnd
+	for _, s := range e.unrecordedEnds {
+		if s.ClientID == clientID {
+			pending = append(pending, s)
+		}
+	}
+	e.unrecordedMu.Unlock()
+	for _, s := range pending {
+		e.recordUnrecordedEnd(ctx, s)
+	}
+}
+
+func (e *Engine) recordUnrecordedEnd(ctx context.Context, s sessionEnd) {
+	ctx, cancel := context.WithTimeout(ctx, endSessionTimeout)
+	defer cancel()
+	ended, err := e.endSession(ctx, s)
+	if err != nil {
+		e.logger.Warn("end session, retried", "client", s.ClientID, "err", err)
+		return
+	}
+	e.unrecordedMu.Lock()
+	delete(e.unrecordedEnds, s.Token)
+	e.unrecordedMu.Unlock()
+	if ended {
+		e.logger.Info("recorded the end of a session that could not be recorded when its connection closed",
+			"client", s.ClientID)
+	}
 }
 
 // FireDueWills publishes every scheduled will whose time has come, each
