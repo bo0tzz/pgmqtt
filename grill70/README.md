@@ -8,9 +8,9 @@ Material behind the design note on issue #70. Nothing here is built into the bro
 - `../internal/torture/deep_topic_test.go`: the probes through a broker (build tag `torture`). They expect the issue's 20,000 subscriptions in the database for the publish and will probes, and none of them for the drain probe.
 
 ```sh
-db=postgres://postgres@127.0.0.1:54370/pgmqtt   # a database a broker has migrated
+db=postgres://postgres@127.0.0.1:54370/pgmqtt   # a UTF-8 database a broker has migrated
 psql -X -q "$db" -f grill70/mqtt_topic_match.sql
-sed 's/mqtt_topic_match_new(/mqtt_topic_match_new_small(/; s/head_chars CONSTANT INT := 256/head_chars CONSTANT INT := 3/' \
+sed 's/mqtt_topic_match_new(/mqtt_topic_match_new_small(/; s/head_chars CONSTANT INT := 256/head_chars CONSTANT INT := 3/; s/varchar(256)/varchar(3)/; s/4096/7/g' \
   grill70/mqtt_topic_match.sql | psql -X -q "$db"
 psql -X -q "$db" -f grill70/fuzz.sql
 grill70/bench.sh "$db"

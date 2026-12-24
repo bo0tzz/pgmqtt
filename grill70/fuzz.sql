@@ -90,3 +90,12 @@ select f, t, mqtt_topic_match(f,t) cur, mqtt_topic_match_new(f,t) new, mqtt_topi
                ('+','a'),('+','a/'),('+/+','a/'),('+/+','/'),('/','/'),('+','/'),('a/+','a'),('a/+','a/'),('+/#','a'),('+/#','$a'),
                ('a','a'),('a','A'),('',''),('a',''),('','a'),(null,'a'),('a',null),('+/b','a/b/c'),('a/+/#','a'),('a/+/#','a/b'),
                ('sport/+','sport/'),('sport/#','sport'),('é/+','é/ü'),('+/é','ü/é'),('+/é','ü/e')) v(f,t);
+\echo == every string of up to 4 characters, as filter and as topic
+with recursive s(v, n) as (
+  select ''::text, 0
+  union all
+  select v || c, n + 1 from s, unnest(array['a','/','+','#','$','é']) c where n < 4)
+select count(*) total, count(*) filter (where mqtt_topic_match(a.v, b.v)) matches,
+       count(*) filter (where mqtt_topic_match(a.v, b.v) is distinct from mqtt_topic_match_new(a.v, b.v)) new_diff,
+       count(*) filter (where mqtt_topic_match(a.v, b.v) is distinct from mqtt_topic_match_new_small(a.v, b.v)) small_diff
+  from s a, s b;
