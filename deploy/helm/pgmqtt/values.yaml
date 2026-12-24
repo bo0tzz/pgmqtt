@@ -213,6 +213,12 @@ networkPolicy:
     from: []
   egress:
     ## Must match the port in the database URL.
+    dns:
+      - namespaceSelector: {}
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+    extra: []
     postgresPort: 5432
     ## Peers the broker may reach on postgresPort. Empty allows any
     ## destination on that port, so that enabling the policy never cuts

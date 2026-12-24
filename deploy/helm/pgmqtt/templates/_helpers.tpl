@@ -90,3 +90,13 @@ a fullname longer than 55 is cut to make room for the suffix.
 {{- end -}}
 {{- $name -}}
 {{- end -}}
+
+{{/*
+"true" for a value that was given, including 0: `with` and `if` skip a
+zero, which is a meaningful maxUnavailable. Renders nothing for null and "".
+*/}}
+{{- define "pgmqtt.isSet" -}}
+{{- if not (or (kindIs "invalid" .) (eq (toString .) "")) -}}
+true
+{{- end -}}
+{{- end -}}

@@ -1,3 +1,19 @@
+{{- $ports := dict }}
+{{- if .Values.listeners.tcp.enabled }}{{- $_ := set $ports (toString (int .Values.listeners.tcp.port)) "listeners.tcp.port" }}{{- end }}
+{{- if .Values.listeners.ws.enabled }}
+{{- with get $ports (toString (int .Values.listeners.ws.port)) }}
+{{- fail (printf "listeners.ws.port and %s are both %d: each listener needs its own port" . (int $.Values.listeners.ws.port)) }}
+{{- end }}
+{{- $_ := set $ports (toString (int .Values.listeners.ws.port)) "listeners.ws.port" }}
+{{- end }}
+{{- if include "pgmqtt.httpServerEnabled" . }}
+{{- with get $ports (toString (int .Values.metrics.port)) }}
+{{- fail (printf "metrics.port and %s are both %d: the metrics and health server needs its own port" . (int $.Values.metrics.port)) }}
+{{- end }}
+{{- end }}
+{{- if and .Values.autoscaling.enabled (gt (int .Values.autoscaling.minReplicas) (int .Values.autoscaling.maxReplicas)) }}
+{{- fail (printf "autoscaling.minReplicas (%d) is greater than autoscaling.maxReplicas (%d)" (int .Values.autoscaling.minReplicas) (int .Values.autoscaling.maxReplicas)) }}
+{{- end }}
 {{- if not (or .Values.listeners.tcp.enabled .Values.listeners.ws.enabled) }}
 {{- fail "listeners.tcp.enabled and listeners.ws.enabled are both false: pgmqttd exits at startup without a listener" }}
 {{- end }}
@@ -42,20 +58,20 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.priorityClassName }}
-      priorityClassName: {{ . }}
+      priorityClassName: {{ . | quote }}
       {{- end }}
       {{- if .Values.hostNetwork }}
       hostNetwork: true
       {{- end }}
       {{- with .Values.dnsPolicy }}
-      dnsPolicy: {{ . }}
+      dnsPolicy: {{ . | quote }}
       {{- end }}
       {{- with .Values.dnsConfig }}
       dnsConfig:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.runtimeClassName }}
-      runtimeClassName: {{ . }}
+      runtimeClassName: {{ . | quote }}
       {{- end }}
       {{- with .Values.podSecurityContext }}
       securityContext:
@@ -84,8 +100,8 @@ spec:
               {{- if .Values.database.existingSecret }}
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.database.existingSecret }}
-                  key: {{ .Values.database.existingSecretKey }}
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.existingSecretKey | quote }}
               {{- else }}
               value: {{ required "database.url is required when database.existingSecret is empty" .Values.database.url | quote }}
               {{- end }}

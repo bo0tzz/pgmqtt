@@ -12,15 +12,21 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.service.type }}
-  {{- with .Values.service.externalTrafficPolicy }}
-  externalTrafficPolicy: {{ . }}
+  {{- $external := has .Values.service.type (list "LoadBalancer" "NodePort") }}
+  {{- if and $external .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
   {{- end }}
-  {{- with .Values.service.loadBalancerIP }}
-  loadBalancerIP: {{ . }}
+  {{- if and (eq .Values.service.type "LoadBalancer") .Values.service.loadBalancerIP }}
+  loadBalancerIP: {{ .Values.service.loadBalancerIP | quote }}
   {{- end }}
-  {{- with .Values.service.loadBalancerSourceRanges }}
+  {{- if .Values.service.loadBalancerSourceRanges }}
+  {{- if eq .Values.service.type "NodePort" }}
+  {{- fail "service.loadBalancerSourceRanges does not restrict a NodePort Service; remove it or use service.type=LoadBalancer" }}
+  {{- end }}
+  {{- end }}
+  {{- if and (eq .Values.service.type "LoadBalancer") .Values.service.loadBalancerSourceRanges }}
   loadBalancerSourceRanges:
-    {{- toYaml . | nindent 4 }}
+    {{- toYaml .Values.service.loadBalancerSourceRanges | nindent 4 }}
   {{- end }}
   selector:
     {{- include "pgmqtt.selectorLabels" . | nindent 4 }}

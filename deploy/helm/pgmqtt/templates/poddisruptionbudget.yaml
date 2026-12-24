@@ -14,15 +14,17 @@ spec:
          a single-replica deploy, render minAvailable=0 so drain works.
          Anyone running multi-replica gets the configured value. Under
          autoscaling the count that matters is the HPA's floor. */}}
+  {{- $max := .Values.podDisruptionBudget.maxUnavailable }}
   {{- $min := .Values.podDisruptionBudget.minAvailable }}
   {{- $replicas := ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled | int }}
-  {{- if and $min (le $replicas 1) }}
+  {{- if include "pgmqtt.isSet" $max }}
+  maxUnavailable: {{ $max }}
+  {{- else if not (include "pgmqtt.isSet" $min) }}
+  {{- fail "podDisruptionBudget: set minAvailable or maxUnavailable, or set enabled=false; a budget with neither allows every eviction" }}
+  {{- else if le $replicas 1 }}
   minAvailable: 0
-  {{- else if $min }}
+  {{- else }}
   minAvailable: {{ $min }}
-  {{- end }}
-  {{- with .Values.podDisruptionBudget.maxUnavailable }}
-  maxUnavailable: {{ . }}
   {{- end }}
   selector:
     matchLabels:

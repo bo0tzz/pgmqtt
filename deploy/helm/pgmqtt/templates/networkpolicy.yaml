@@ -49,17 +49,17 @@ spec:
         {{- end }}
     {{- end }}
   egress:
-    # DNS — required so the pgxpool can resolve the postgres Service host.
-    - to:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
+    # DNS, or the broker cannot resolve the Postgres host. With no peers
+    # the rule has no `to` and allows any destination on port 53.
+    - ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
+      {{- with .Values.networkPolicy.egress.dns }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     # Postgres. With no peers configured the rule has no `to`, which allows
     # any destination on the Postgres port: the chart cannot know where the
     # database lives, and leaving the rule out cuts the broker off from it.
@@ -101,4 +101,7 @@ spec:
           port: 443
         - protocol: TCP
           port: 6443
+    {{- with .Values.networkPolicy.egress.extra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- end }}
