@@ -73,6 +73,32 @@ lacks() {
     fi
 }
 
+# service <name> <service name>: one Service of an earlier render.
+service() {
+    awk -v want="  name: $2" '
+        function flush() { if (doc ~ /(^|\n)kind: Service\n/ && index(doc, want "\n")) printf "%s", doc; doc = "" }
+        /^---/ { flush(); next }
+        { doc = doc $0 "\n" }
+        END { flush() }
+    ' "$OUT/$1/rendered.yaml"
+}
+
+# service_has / service_lacks <name> <service name> <fixed string>
+service_has() {
+    service "$1" "$2" | grep -qF -- "$3" || {
+        echo "helm-check: render '$1': Service '$2' is missing: $3" >&2
+        return 1
+    }
+}
+
+service_lacks() {
+    service_has "$1" "$2" 'kind: Service' || return 1
+    if service "$1" "$2" | grep -qF -- "$3"; then
+        echo "helm-check: render '$1': Service '$2' must not contain: $3" >&2
+        return 1
+    fi
+}
+
 # refuses <name> <message fragment> <helm args...>: values the chart must
 # reject at render time, with an error that names the actual problem.
 refuses() {
@@ -98,6 +124,27 @@ renders() {
     render default \
         --set database.url='postgres://x/y'
     has default 'sleep:'
+
+    # The metrics port is off the broker's Service, which may be external,
+    # and on a ClusterIP Service of its own.
+    service_lacks default pgmqtt 'name: metrics'
+    service_has default pgmqtt-metrics 'type: ClusterIP'
+    service_has default pgmqtt-metrics 'name: metrics'
+    service_lacks default pgmqtt-metrics 'name: mqtt'
+
+    render loadbalancer \
+        --set database.url='postgres://x/y' \
+        --set service.type=LoadBalancer \
+        --set serviceMonitor.enabled=true
+    service_has loadbalancer pgmqtt 'type: LoadBalancer'
+    service_lacks loadbalancer pgmqtt 'name: metrics'
+    service_has loadbalancer pgmqtt-metrics 'type: ClusterIP'
+    service_has loadbalancer pgmqtt-metrics 'name: metrics'
+    service_lacks loadbalancer pgmqtt-metrics 'name: mqtt'
+    # prometheus-operator would otherwise name the job after the metrics
+    # Service; the label keeps it the release's fullname.
+    has loadbalancer 'jobLabel: pgmqtt.io/scrape-job'
+    service_has loadbalancer pgmqtt-metrics 'pgmqtt.io/scrape-job: "pgmqtt"'
 
     # The preStop delay is independent of the probes.
     render probes-off \
@@ -126,6 +173,7 @@ renders() {
     has metrics-off 'path: /healthz/ready'
     lacks metrics-off 'targetPort: metrics'
     lacks metrics-off 'kind: ServiceMonitor'
+    lacks metrics-off 'name: pgmqtt-metrics'
     lacks metrics-off 'port: 9090'
 
     # No HTTP server at all: TCP probes on the MQTT port.
@@ -187,6 +235,11 @@ renders() {
         --set database.url='postgres://x/y' \
         --set fullnameOverride="$x53-yyyyyyyyy"
     has long-name "value: \"$x53-operator\""
+    # So does the metrics Service name: 63 characters with its suffix.
+    service_has long-name "$x53-y-metrics" 'name: metrics'
+    refuses metrics-name-collision "would get the broker Service's name" \
+        --set database.url='postgres://x/y' \
+        --set fullnameOverride="$x53-y-metrics"
     lacks overrides 'initialDelaySeconds: 5'
     lacks overrides 'initialDelaySeconds: 2'
 
@@ -277,7 +330,7 @@ renders() {
     # Prometheus renames a metric's own `job` label to `exported_job`, so
     # a dashboard query grouping by it sees one series.
     lacks everything 'by (job)'
-    # `job` is the Service name, which follows the release name.
+    # `job` is the chart's fullname, which follows the release name.
     lacks everything 'job=\"'
 
     render netpol-pinned \

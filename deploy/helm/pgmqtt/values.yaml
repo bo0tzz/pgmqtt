@@ -105,6 +105,12 @@ service:
 ## to true if you have prometheus-operator installed. The metrics endpoint
 ## listens on metrics.port (below) and exports pgmqtt_* counters plus Go
 ## runtime metrics + pgxpool stats. Not rendered when metrics.enabled=false.
+##
+## It selects the `<fullname>-metrics` Service (see `metrics:` below), so
+## the `service` target label is `<fullname>-metrics`. `job` is `<fullname>`:
+## the ServiceMonitor takes it from that Service's `pgmqtt.io/scrape-job`
+## label. A ServiceMonitor of your own without that `jobLabel` gets
+## `<fullname>-metrics` as `job`.
 serviceMonitor:
   enabled: false
   ## Scrape interval; passed straight through to the ServiceMonitor spec.
@@ -120,12 +126,22 @@ serviceMonitor:
   labels: {}
 
 ## Metrics exposure. The binary serves /metrics and the /healthz/* probe
-## endpoints from one HTTP server on `port`. enabled=false removes the
-## port from the Service and from the NetworkPolicy ingress rule and drops
-## the ServiceMonitor, but while HTTP probes are on (probes.useHTTP, the
-## default) the server keeps listening on the Pod so the probes have
-## something to hit, and /metrics stays reachable on the Pod IP. To run
-## without the HTTP server at all, also set probes.useHTTP=false.
+## endpoints from one HTTP server on `port`.
+##
+## The port is not on the broker's Service. It has a Service of its own,
+## `<fullname>-metrics`, which is always ClusterIP whatever service.type
+## is: the HTTP server has no authentication and no connection limit, so
+## it must not be reachable wherever MQTT is.
+## A fullname longer than 55 characters is cut to 55 before the suffix,
+## so read the name from the cluster rather than deriving it:
+##   kubectl get svc -l pgmqtt.io/scrape-job
+##
+## enabled=false removes that Service, takes the port out of the
+## NetworkPolicy ingress rule and drops the ServiceMonitor, but while HTTP
+## probes are on (probes.useHTTP, the default) the server keeps listening
+## on the Pod so the probes have something to hit, and /metrics stays
+## reachable on the Pod IP. To run without the HTTP server at all, also
+## set probes.useHTTP=false.
 metrics:
   enabled: true
   port: 9090

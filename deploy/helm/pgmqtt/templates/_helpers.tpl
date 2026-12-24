@@ -77,3 +77,16 @@ second leader while old and new Pods overlap.
 {{- define "pgmqtt.leaderElectionID" -}}
 {{- printf "%s-operator" (regexReplaceAll "[^a-z0-9]+$" (include "pgmqtt.fullname" . | trunc 54) "") -}}
 {{- end -}}
+
+{{/*
+The metrics port has its own ClusterIP Service, so that an external
+Service type on the main one does not expose it. At most 63 characters:
+a fullname longer than 55 is cut to make room for the suffix.
+*/}}
+{{- define "pgmqtt.metricsServiceName" -}}
+{{- $name := printf "%s-metrics" (regexReplaceAll "[^a-z0-9]+$" (include "pgmqtt.fullname" . | trunc 55) "") -}}
+{{- if eq $name (include "pgmqtt.fullname" .) -}}
+{{- fail (printf "the metrics Service would get the broker Service's name (%s); use a name that is shorter or does not end in -metrics, or set metrics.enabled=false" $name) -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}
