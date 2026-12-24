@@ -54,7 +54,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
         with:
-          version: latest
+          version: v4.3.3
       - name: lint + render + strict parse
         # kustomize ships on ubuntu-latest; it strict-parses each render
         # the way Flux's post-renderer does (issue #38).
@@ -74,13 +74,9 @@ jobs:
           python-version: '3.15'
       - uses: azure/setup-helm@v5
         with:
-          version: latest
-      - name: install paho deps
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install paho-mqtt
+          version: v4.3.3
       - name: clone paho.mqtt.testing
-        run: git clone --depth 1 https://github.com/eclipse/paho.mqtt.testing /tmp/paho
+        run: scripts/fetch-paho.sh /tmp/paho
       - name: tier2 validate
         run: bash scripts/validate.sh tier2 --paho /tmp/paho
       - name: upload artifacts on failure
@@ -151,7 +147,7 @@ jobs:
           cluster_name: pgmqtt-smoke
       - uses: azure/setup-helm@v5
         with:
-          version: latest
+          version: v4.3.3
       - name: install cloudnative-pg operator
         run: |
           CNPG_VERSION=1.29.1

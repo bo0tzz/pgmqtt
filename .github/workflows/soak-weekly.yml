@@ -37,7 +37,7 @@ jobs:
 
       - uses: azure/setup-helm@v5
         with:
-          version: latest
+          version: v4.3.3
 
       - name: install paho deps
         run: |
@@ -45,7 +45,7 @@ jobs:
           python3 -m pip install paho-mqtt
 
       - name: clone paho.mqtt.testing
-        run: git clone --depth 1 https://github.com/eclipse/paho.mqtt.testing /tmp/paho
+        run: scripts/fetch-paho.sh /tmp/paho
 
       - name: tier3 validate
         # kind, kubectl and kustomize ship on ubuntu-latest. validate.sh
@@ -80,7 +80,7 @@ jobs:
 
       - uses: azure/setup-helm@v5
         with:
-          version: latest
+          version: v4.3.3
 
       - uses: helm/kind-action@v1
         with:
