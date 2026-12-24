@@ -26,7 +26,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -40,18 +39,6 @@ import (
 
 	mqttwire "github.com/bo0tzz/pgmqtt/internal/mqtt"
 )
-
-// subStats accumulates per-subscriber receive counts, tracked per-publisher
-// so multiple publishers don't collide in the seq space. Loss is counted at
-// end-of-run via gap analysis on each publisher's seen-sequence map.
-type subStats struct {
-	received atomic.Int64
-	dups     atomic.Int64
-	mu       sync.Mutex
-	// seen[pub_id][seq] = times-received. Loss = gaps in seen[pub_id]
-	// over [0, max_seq_for_pub]. Dups = any seen[pub_id][seq] > 1.
-	seen map[uint16]map[int64]int
-}
 
 // payload layout: 2 bytes BE pub_id || 8 bytes BE seq. Subscribers decode
 // both fields to attribute the publish to the right publisher.
@@ -80,6 +67,7 @@ func main() {
 	qos := flag.Int("qos", 1, "QoS for publishes (0/1/2)")
 	subs := flag.Int("subs", 1, "number of subscribers")
 	pubs := flag.Int("pubs", 1, "number of concurrent publishers (each on its own conn + topic)")
+	minQoS0Pct := flag.Int("min-qos0-pct", 95, "QoS 0 only: fail when fewer than this percentage of published×subs arrive")
 	inflight := flag.Int("inflight", 1, "per-publisher in-flight PUBLISH window (1 = strict serial). >1 pipelines PUBLISH→PUBACK to push past RTT limits; should be ≤ broker's serverReceiveMaximum")
 	topic := flag.String("topic", "soak/x", "topic prefix; each publisher uses '<topic>/<pub-id>'; subscribers wildcard-subscribe '<topic>/+'")
 	flag.Parse()
@@ -106,27 +94,36 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	endAt := time.Now().Add(*dur)
-
 	// Subscribers wildcard-subscribe to <topic>/+ so they get publishes
 	// from every publisher.
 	subFilter := *topic + "/+"
 
-	subStatsList := make([]*subStats, *subs)
+	subStatsList := make([]*subLedger, *subs)
 	var subWG sync.WaitGroup
+	subscribed := make(chan struct{}, *subs)
 	for i := 0; i < *subs; i++ {
-		s := &subStats{seen: map[uint16]map[int64]int{}}
+		s := newSubLedger()
 		subStatsList[i] = s
 		subWG.Add(1)
-		go func(idx int, st *subStats) {
+		go func(idx int, st *subLedger) {
 			defer subWG.Done()
 			runSubscriber(ctx, *broker, fmt.Sprintf("soak-sub-%d", idx), *user, *pass,
-				subFilter, byte(*qos), st)
+				subFilter, byte(*qos), st, subscribed)
 		}(i, s)
 	}
 
-	// Give subscribers a moment to land their SUBSCRIBE.
-	time.Sleep(500 * time.Millisecond)
+	// A publish that beats a SUBSCRIBE is not a lost message.
+	for i := 0; i < *subs; i++ {
+		select {
+		case <-subscribed:
+		case <-time.After(subscribeTimeout):
+			log.Fatalf("FAIL: %d of %d subscribers had no SUBACK after %s", *subs-i, *subs, subscribeTimeout)
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	endAt := time.Now().Add(*dur)
 
 	// Publishers. Each gets its own connection (separate goroutine), client_id,
 	// payload pub_id, and topic. Total target rate is split evenly; if the
@@ -134,8 +131,21 @@ func main() {
 	// first few publishers.
 	var published atomic.Int64
 	publishedByPub := make([]*atomic.Int64, *pubs)
+	ledgers := make([]*pubLedger, *pubs)
 	for i := range publishedByPub {
 		publishedByPub[i] = new(atomic.Int64)
+		ledgers[i] = &pubLedger{}
+	}
+	snapshots := func() ([]pubRecord, []subRecord) {
+		pr := make([]pubRecord, len(ledgers))
+		for i, l := range ledgers {
+			pr[i] = l.snapshot()
+		}
+		sr := make([]subRecord, len(subStatsList))
+		for i, s := range subStatsList {
+			sr[i] = s.snapshot()
+		}
+		return pr, sr
 	}
 
 	// Per-minute heartbeat: long soaks otherwise look identical to a frozen
@@ -184,7 +194,7 @@ func main() {
 			pubTopic := fmt.Sprintf("%s/pub-%d", *topic, idx)
 			runPublisher(ctx, *broker, fmt.Sprintf("soak-pub-%d", idx),
 				*user, *pass, pubTopic, byte(*qos), r, *inflight, endAt,
-				uint16(idx), publishedByPub[idx])
+				uint16(idx), publishedByPub[idx], ledgers[idx])
 		}(i, myRate)
 	}
 	pubWG.Wait()
@@ -218,6 +228,13 @@ func main() {
 	var lastReceived int64
 	unchangedFor := time.Duration(0)
 	for {
+		if *qos >= 1 {
+			if pr, sr := snapshots(); delivered(pr, sr) {
+				log.Printf("drain: every acknowledged publish delivered (drain took %s)",
+					time.Since(drainStart).Round(time.Second))
+				break
+			}
+		}
 		time.Sleep(drainPollInterval)
 		var curReceived int64
 		for _, s := range subStatsList {
@@ -243,72 +260,32 @@ func main() {
 	cancel()
 	subWG.Wait()
 
-	// Compute loss via gap analysis per publisher × subscriber. A sequence
-	// is "lost" for (sub, pub) if it's in [0, max_observed_for_that_pub]
-	// but missing from sub's seen map for that pub.
-	type subReport struct {
-		Received int64 `json:"received"`
-		Dups     int64 `json:"dups"`
-		Lost     int64 `json:"lost"`
-	}
-	reports := make([]subReport, len(subStatsList))
-	totalLost := int64(0)
-	totalDups := int64(0)
-	for i, s := range subStatsList {
-		s.mu.Lock()
-		var lost int64
-		for _, perPub := range s.seen {
-			var maxSeq int64 = -1
-			for k := range perPub {
-				if k > maxSeq {
-					maxSeq = k
-				}
-			}
-			if maxSeq < 0 {
-				continue
-			}
-			for j := int64(0); j <= maxSeq; j++ {
-				if _, ok := perPub[j]; !ok {
-					lost++
-				}
-			}
-		}
-		dups := s.dups.Load()
-		s.mu.Unlock()
-		reports[i] = subReport{Received: s.received.Load(), Dups: dups, Lost: lost}
-		totalLost += lost
-		totalDups += dups
-	}
-
+	pr, sr := snapshots()
+	v := judge(*qos, pr, sr, *minQoS0Pct)
 	out := map[string]any{
-		"broker":      *broker,
-		"qos":         *qos,
-		"duration":    dur.String(),
-		"rate":        *rate,
-		"subs":        *subs,
-		"pubs":        *pubs,
-		"published":   published.Load(),
-		"sub_reports": reports,
-		"total_lost":  totalLost,
-		"total_dups":  totalDups,
+		"broker":       *broker,
+		"qos":          *qos,
+		"duration":     dur.String(),
+		"rate":         *rate,
+		"subs":         *subs,
+		"pubs":         *pubs,
+		"published":    v.Published,
+		"sent_unacked": v.Unacked,
+		"sub_reports":  v.SubReports,
+		"total_lost":   v.TotalLost,
+		"total_dups":   v.TotalDups,
+		"failures":     v.Failures,
+		"verdict":      v.Verdict,
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(out)
 
-	if *qos >= 1 && totalLost > 0 {
-		log.Printf("FAIL: QoS %d had %d lost messages across %d subscribers", *qos, totalLost, *subs)
+	if v.Verdict != "pass" {
+		for _, f := range v.Failures {
+			log.Printf("FAIL: %s", f)
+		}
 		os.Exit(1)
-	}
-	if *qos == 2 && totalDups > 0 {
-		// QoS-2 duplicates are expected when the *publisher* reconnects
-		// with a fresh session — the broker's `inbound_qos2` dedup is
-		// keyed on (client_id, packet_id) and a clean-start publisher
-		// gets a new packet-id space. Real producers maintain durable
-		// QoS-2 state across restarts; the soak rig's publisher
-		// doesn't. Log the count but don't fail.
-		log.Printf("INFO: QoS 2 saw %d duplicates across %d subscribers (expected under publisher chaos with cleanstart=true)",
-			totalDups, *subs)
 	}
 }
 
@@ -325,10 +302,10 @@ func main() {
 // using a separate read goroutine to demux PUBACKs by packet_id. QoS 0
 // and QoS 2 always use the strict-serial path.
 func runPublisher(ctx context.Context, broker, clientID, user, pass, topic string,
-	qos byte, rate, inflight int, endAt time.Time, pubID uint16, published *atomic.Int64) {
+	qos byte, rate, inflight int, endAt time.Time, pubID uint16, published *atomic.Int64, ledger *pubLedger) {
 	if qos == 1 && inflight > 1 {
 		runPublisherPipelined(ctx, broker, clientID, user, pass, topic,
-			rate, inflight, endAt, pubID, published)
+			rate, inflight, endAt, pubID, published, ledger)
 		return
 	}
 	tick := time.NewTicker(time.Second / time.Duration(rate))
@@ -375,8 +352,10 @@ func runPublisher(ctx context.Context, broker, clientID, user, pass, topic strin
 				disconnected = true
 				continue
 			}
+			ledger.sent(seq)
 			switch qos {
 			case 0:
+				ledger.ack(seq)
 				seq++
 				published.Add(1)
 			case 1:
@@ -399,6 +378,7 @@ func runPublisher(ctx context.Context, broker, clientID, user, pass, topic strin
 					disconnected = true
 					continue
 				}
+				ledger.ack(seq)
 				seq++
 				published.Add(1)
 			case 2:
@@ -440,6 +420,7 @@ func runPublisher(ctx context.Context, broker, clientID, user, pass, topic strin
 					disconnected = true
 					continue
 				}
+				ledger.ack(seq)
 				seq++
 				published.Add(1)
 			}
@@ -463,7 +444,7 @@ func runPublisher(ctx context.Context, broker, clientID, user, pass, topic strin
 // dups at the subscriber — that's the correct QoS-1 at-least-once
 // trade-off.
 func runPublisherPipelined(ctx context.Context, broker, clientID, user, pass, topic string,
-	rate, inflight int, endAt time.Time, pubID uint16, published *atomic.Int64) {
+	rate, inflight int, endAt time.Time, pubID uint16, published *atomic.Int64, ledger *pubLedger) {
 	tick := time.NewTicker(time.Second / time.Duration(rate))
 	defer tick.Stop()
 
@@ -497,9 +478,13 @@ func runPublisherPipelined(ctx context.Context, broker, clientID, user, pass, to
 					return
 				}
 				outstandingMu.Lock()
+				ackedSeq, known := outstanding[ack.PacketID]
 				delete(outstanding, ack.PacketID)
 				outstandingMu.Unlock()
-				published.Add(1)
+				if known {
+					ledger.ack(ackedSeq)
+					published.Add(1)
+				}
 				select {
 				case <-slot:
 				default:
@@ -568,6 +553,7 @@ func runPublisherPipelined(ctx context.Context, broker, clientID, user, pass, to
 			outstandingMu.Lock()
 			outstanding[pid] = seqToSend
 			outstandingMu.Unlock()
+			ledger.sent(seqToSend)
 			pk := &packets.Packet{
 				FixedHeader:     packets.FixedHeader{Type: packets.Publish, Qos: 1},
 				ProtocolVersion: mqttwire.ProtocolMQTT5,
@@ -600,14 +586,14 @@ func runPublisherPipelined(ctx context.Context, broker, clientID, user, pass, to
 // Returns the connection + reader on success. Discards the CONNACK's
 // session_present flag; use connectWithBackoffV5 if the caller needs it.
 func connectWithBackoff(ctx context.Context, broker, clientID, user, pass string, persistent bool) (net.Conn, *mqttwire.Reader, error) {
-	c, r, _, err := connectWithBackoffV5(ctx, broker, clientID, user, pass, persistent)
+	c, r, _, err := connectWithBackoffV5(ctx, broker, clientID, user, pass, persistent, !persistent)
 	return c, r, err
 }
 
 // connectWithBackoffV5 is like connectWithBackoff but additionally returns
 // the CONNACK's session_present flag — needed by persistent subscribers
 // to decide whether to re-issue SUBSCRIBE.
-func connectWithBackoffV5(ctx context.Context, broker, clientID, user, pass string, persistent bool) (net.Conn, *mqttwire.Reader, bool, error) {
+func connectWithBackoffV5(ctx context.Context, broker, clientID, user, pass string, persistent, cleanStart bool) (net.Conn, *mqttwire.Reader, bool, error) {
 	for {
 		if ctx.Err() != nil {
 			return nil, nil, false, ctx.Err()
@@ -623,7 +609,7 @@ func connectWithBackoffV5(ctx context.Context, broker, clientID, user, pass stri
 			}
 		}
 		r := mqttwire.NewReader(c)
-		sessionPresent, err := connectOptsV5(c, r, clientID, user, pass, persistent)
+		sessionPresent, err := connectOptsV5(c, r, clientID, user, pass, persistent, cleanStart)
 		if err != nil {
 			log.Printf("connect %q: %v — retrying in 500ms", clientID, err)
 			_ = c.Close()
@@ -638,28 +624,45 @@ func connectWithBackoffV5(ctx context.Context, broker, clientID, user, pass stri
 	}
 }
 
-// runSubscriber subscribes and accumulates per-sequence counts. Uses a
-// persistent v5 session so messages published during the disconnect
-// window are queued and drained on reconnect — required for zero-loss
-// QoS-1 under broker chaos.
-//
-// On the FIRST connect (session_present=false in CONNACK), we send
-// SUBSCRIBE. On reconnect (session_present=true), the subscription is
-// already there — re-sending SUBSCRIBE here would interleave SUBACK
-// with the drained PUBLISH backlog and cause spurious dups/loss in the
-// rig.
+const (
+	subscribeTimeout = 30 * time.Second
+	sessionExpiry    = 3600
+	keepAlive        = 60
+	// A subscriber that only receives QoS 0 sends nothing of its own, and
+	// the broker closes a client that is silent for 1.5 keep-alives.
+	pingAfterIdle = keepAlive * time.Second / 3
+)
+
+// runSubscriber subscribes and records what arrives. Its first CONNECT
+// starts a clean session, so nothing left over from an earlier run with
+// the same client id is delivered into this one; later CONNECTs resume
+// that session, so what was published while it was away is not lost.
 func runSubscriber(ctx context.Context, broker, clientID, user, pass, topic string,
-	qos byte, stats *subStats) {
-	subscribed := false
+	qos byte, stats *subLedger, subscribed chan<- struct{}) {
+	first := true
+	// QoS 2 packet ids this client has answered with PUBREC and not yet
+	// seen released. A PUBLISH with one of them is a resend.
+	pendingRel := map[uint16]bool{}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		c, r, sessionPresent, err := connectWithBackoffV5(ctx, broker, clientID, user, pass, true)
+		c, r, sessionPresent, err := connectWithBackoffV5(ctx, broker, clientID, user, pass, true, first)
 		if err != nil {
 			return
 		}
-		if !subscribed || !sessionPresent {
+		resumed := !first && sessionPresent
+		if !first {
+			stats.mu.Lock()
+			stats.reconnects++
+			if !sessionPresent {
+				stats.sessionsLost++
+			}
+			stats.mu.Unlock()
+			log.Printf("subscriber %s: reconnected, session present=%v", clientID, sessionPresent)
+		}
+		if !resumed {
+			clear(pendingRel)
 			sub := &packets.Packet{
 				FixedHeader:     packets.FixedHeader{Type: packets.Subscribe, Qos: 1},
 				ProtocolVersion: mqttwire.ProtocolMQTT5,
@@ -671,16 +674,23 @@ func runSubscriber(ctx context.Context, broker, clientID, user, pass, topic stri
 				_ = c.Close()
 				continue
 			}
-			subscribed = true
 		}
-		readSubscriber(ctx, c, r, stats)
+		first = false
+		readSubscriber(ctx, c, r, clientID, qos, resumed, pendingRel, stats, subscribed)
 		_ = c.Close()
 	}
 }
 
-// readSubscriber pumps inbound PUBLISHes from one connection's lifetime.
+// readSubscriber pumps inbound packets for one connection's lifetime.
 // Returns when the connection drops (caller will reconnect) or ctx ends.
-func readSubscriber(ctx context.Context, c net.Conn, r *mqttwire.Reader, stats *subStats) {
+func readSubscriber(ctx context.Context, c net.Conn, r *mqttwire.Reader, clientID string,
+	qos byte, resumed bool, pendingRel map[uint16]bool, stats *subLedger, subscribed chan<- struct{}) {
+	lastWrite := time.Now()
+	write := func(pk *packets.Packet) {
+		pk.ProtocolVersion = mqttwire.ProtocolMQTT5
+		_ = mqttwire.Write(c, pk)
+		lastWrite = time.Now()
+	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -689,68 +699,54 @@ func readSubscriber(ctx context.Context, c net.Conn, r *mqttwire.Reader, stats *
 		pk, err := r.Read()
 		if err != nil {
 			if errIsTimeout(err) {
+				if time.Since(lastWrite) >= pingAfterIdle {
+					write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pingreq}})
+				}
 				continue
 			}
 			if ctx.Err() != nil {
 				return
 			}
-			if err == io.EOF {
-				return
-			}
-			log.Printf("subscriber read: %v — reconnecting", err)
+			log.Printf("subscriber %s read: %v — reconnecting", clientID, err)
 			return
 		}
-		// Single-read-loop dispatch by packet type. Anything that's not
-		// a PUBLISH or PUBREL is either a protocol reply we asked for
-		// (SUBACK/UNSUBACK/PINGRESP) or a server-initiated control
-		// (DISCONNECT) — the latter ends the session, the former are
-		// no-ops here.
 		switch pk.FixedHeader.Type {
+		case packets.Suback:
+			if len(pk.ReasonCodes) != 1 || pk.ReasonCodes[0] != qos {
+				log.Fatalf("FAIL: subscriber %s asked for QoS %d, SUBACK says %v", clientID, qos, pk.ReasonCodes)
+			}
+			select {
+			case subscribed <- struct{}{}:
+			default:
+			}
 		case packets.Publish:
 			pubID, seq, ok := decodePayload(pk.Payload)
 			if !ok {
 				continue
 			}
-			stats.mu.Lock()
-			perPub := stats.seen[pubID]
-			if perPub == nil {
-				perPub = map[int64]int{}
-				stats.seen[pubID] = perPub
+			if pk.FixedHeader.Qos != qos {
+				stats.mu.Lock()
+				stats.wrongQoS++
+				stats.mu.Unlock()
 			}
-			perPub[seq]++
-			if perPub[seq] > 1 {
-				stats.dups.Add(1)
-			}
-			stats.mu.Unlock()
-			stats.received.Add(1)
 			switch pk.FixedHeader.Qos {
+			case 0:
+				stats.record(pubID, seq, false)
 			case 1:
-				_ = mqttwire.Write(c, &packets.Packet{
-					FixedHeader:     packets.FixedHeader{Type: packets.Puback},
-					ProtocolVersion: mqttwire.ProtocolMQTT5,
-					PacketID:        pk.PacketID,
-				})
+				stats.record(pubID, seq, resumed && pk.FixedHeader.Dup)
+				write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Puback}, PacketID: pk.PacketID})
 			case 2:
-				// Send PUBREC immediately. The matching PUBREL arrives
-				// asynchronously and is handled by the next iteration's
-				// case packets.Pubrel below — not by a synchronous
-				// blocking r.Read here, which would silently swallow
-				// any concurrent PUBLISH the broker delivers in the
-				// meantime (broker's outbound flow control allows
-				// multiple in-flight QoS-2 deliveries per subscriber).
-				_ = mqttwire.Write(c, &packets.Packet{
-					FixedHeader:     packets.FixedHeader{Type: packets.Pubrec},
-					ProtocolVersion: mqttwire.ProtocolMQTT5,
-					PacketID:        pk.PacketID,
-				})
+				if !pendingRel[pk.PacketID] {
+					pendingRel[pk.PacketID] = true
+					stats.record(pubID, seq, resumed && pk.FixedHeader.Dup)
+				}
+				write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrec}, PacketID: pk.PacketID})
 			}
 		case packets.Pubrel:
-			_ = mqttwire.Write(c, &packets.Packet{
-				FixedHeader:     packets.FixedHeader{Type: packets.Pubcomp},
-				ProtocolVersion: mqttwire.ProtocolMQTT5,
-				PacketID:        pk.PacketID,
-			})
+			delete(pendingRel, pk.PacketID)
+			write(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubcomp}, PacketID: pk.PacketID})
 		case packets.Disconnect:
+			log.Printf("subscriber %s: server sent DISCONNECT 0x%02X — reconnecting", clientID, pk.ReasonCode)
 			return
 		}
 	}
@@ -761,7 +757,7 @@ func dial(addr string) (net.Conn, error) {
 }
 
 func connect(c net.Conn, r *mqttwire.Reader, clientID, user, pass string) error {
-	_, err := connectOptsV5(c, r, clientID, user, pass, false)
+	_, err := connectOptsV5(c, r, clientID, user, pass, false, true)
 	return err
 }
 
@@ -770,11 +766,11 @@ func connect(c net.Conn, r *mqttwire.Reader, clientID, user, pass string) error 
 // SessionExpiryInterval of 1h so the broker preserves the session across
 // reconnects — required for zero-loss QoS-1 under broker chaos. Returns
 // the CONNACK's SessionPresent flag.
-func connectOptsV5(c net.Conn, r *mqttwire.Reader, clientID, user, pass string, persistent bool) (bool, error) {
+func connectOptsV5(c net.Conn, r *mqttwire.Reader, clientID, user, pass string, persistent, cleanStart bool) (bool, error) {
 	cp := packets.ConnectParams{
 		ProtocolName:     []byte("MQTT"),
-		Clean:            !persistent,
-		Keepalive:        60,
+		Clean:            cleanStart,
+		Keepalive:        keepAlive,
 		ClientIdentifier: clientID,
 	}
 	if user != "" {
@@ -791,7 +787,7 @@ func connectOptsV5(c net.Conn, r *mqttwire.Reader, clientID, user, pass string, 
 		Connect:         cp,
 	}
 	if persistent {
-		pk.Properties.SessionExpiryInterval = 3600
+		pk.Properties.SessionExpiryInterval = sessionExpiry
 		pk.Properties.SessionExpiryIntervalFlag = true
 	}
 	if err := mqttwire.Write(c, pk); err != nil {
