@@ -485,6 +485,9 @@ func takeoverRound(t *testing.T, mh *enginetest.MultiHarness, s takeoverShape, b
 			if err != nil {
 				return
 			}
+			if pk.FixedHeader.Type == packets.Disconnect {
+				t.Logf("G74 old connection was sent DISCONNECT 0x%02x", pk.ReasonCode)
+			}
 			if !s.oldAcks {
 				continue
 			}
@@ -556,6 +559,7 @@ func takeoverRound(t *testing.T, mh *enginetest.MultiHarness, s takeoverShape, b
 	}
 	old.Kill()
 	<-oldDone
+	t.Logf("G74 round done")
 
 	for _, d := range left {
 		t.Errorf("delivery left behind: %s", d)

@@ -547,7 +547,7 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 			return uuid.Nil, uuid.Nil, false, err
 		}
 	}
-	if ended || c.cleanStart {
+	if ended || c.cleanStart || !existed {
 		// [MQTT-4.1.0-2]: an expired session is over, whether or not a
 		// janitor has swept it yet. Its row is kept and rewritten below:
 		// another CONNECT for this client may be waiting for the row's

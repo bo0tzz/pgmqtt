@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mochi-mqtt/server/v2/packets"
 
 	mqttwire "github.com/bo0tzz/pgmqtt/internal/mqtt"
@@ -160,9 +162,6 @@ type queuedDelivery struct {
 // something changes: a new delivery, or an acknowledgement freeing a
 // Receive Maximum slot. Only the sender goroutine calls it.
 func (c *Conn) drainBatch(ctx context.Context) (int, error) {
-	if err := c.settleClaim(ctx); err != nil {
-		return 0, c.superseded(err)
-	}
 	// With the window full, QoS>0 rows have to wait, but QoS 0 behind
 	// them need not: ordering is only promised within a QoS level.
 	canQoS1 := c.inflightAvailable()
@@ -270,6 +269,9 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 			ok, err := c.claimInflight(ctx, o.d.id, o.pk)
 			if err != nil {
 				c.returnInflight()
+				if errors.Is(err, errClaimUnknown) {
+					c.shutdown()
+				}
 				return disposed, c.superseded(err)
 			}
 			if !ok {
@@ -405,42 +407,17 @@ const (
 		SELECT EXISTS (SELECT 1 FROM own), ARRAY(SELECT id FROM del)`
 )
 
-type unsettledClaim struct {
-	deliveryID int64
-	pid        uint16
-}
+// errClaimUnknown means the claim statement may have committed although
+// it returned an error: the reply was lost, not refused. The row may be
+// in flight without ever having been written. Only a resume sends such
+// a row, so the connection has to end; the fence makes that airtight,
+// because the next takeover waits for a claim still running and then
+// sees what it did.
+var errClaimUnknown = errors.New("claim of unknown outcome")
 
-// A claim that failed after it committed has left a row in flight that
-// was never written. Nothing was sent under its packet id and, checked
-// under the fence, no other connection has had the chance to resend it,
-// so it can go back to the queue, where its id puts it ahead of
-// everything that was queued behind it.
-const unclaimSQL = `
-	WITH own AS MATERIALIZED (
-		SELECT 1 FROM sessions
-		 WHERE client_id = $3 AND session_token = $4
-		   FOR SHARE
-	), upd AS (
-		UPDATE deliveries SET packet_id = NULL, state = 0
-		 WHERE id = $2 AND state = 1 AND packet_id = $1 AND EXISTS (SELECT 1 FROM own)
-	)
-	SELECT EXISTS (SELECT 1 FROM own)`
-
-func (c *Conn) settleClaim(ctx context.Context) error {
-	u := c.unsettled
-	if u == nil {
-		return nil
-	}
-	var owner bool
-	if err := c.eng.pool.QueryRow(ctx, unclaimSQL,
-		int(u.pid), u.deliveryID, c.clientID, c.sessionToken).Scan(&owner); err != nil {
-		return err
-	}
-	c.unsettled = nil
-	if !owner {
-		return errNotOwner
-	}
-	return nil
+func claimOutcomeUnknown(err error) bool {
+	var pgErr *pgconn.PgError
+	return !errors.As(err, &pgErr) && !pgconn.SafeToRetry(err)
 }
 
 // claimInflight gives a queued QoS>0 delivery a packet id and marks it in
@@ -465,7 +442,9 @@ func (c *Conn) claimInflight(ctx context.Context, deliveryID int64, pk *packets.
 		err = c.eng.grillFaultAt("claim-reply", c.clientID)
 	}
 	if err != nil {
-		c.unsettled = &unsettledClaim{deliveryID: deliveryID, pid: pid}
+		if claimOutcomeUnknown(err) {
+			return false, fmt.Errorf("%w: %v", errClaimUnknown, err)
+		}
 		return false, err
 	}
 	if !owner {
@@ -510,6 +489,9 @@ func (c *Conn) deleteQueued(ctx context.Context, ids []int64) ([]int64, error) {
 func (c *Conn) superseded(err error) error {
 	if !errors.Is(err, errNotOwner) {
 		return err
+	}
+	if c.carryOutClose() {
+		return nil
 	}
 	c.eng.logger.Info("closing a connection that no longer owns its session", "client", c.clientID)
 	c.takenOver.Store(true)

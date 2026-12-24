@@ -80,10 +80,6 @@ type Conn struct {
 	heldMu sync.Mutex
 	held   map[uint16]byte
 
-	// unsettled is a claim whose statement failed, so that it may or
-	// may not have committed. Sender goroutine only.
-	unsettled *unsettledClaim
-
 	// senderActive is set once the sender goroutine is running.
 	// closeNotice holds a requested server-side close: 0 for none,
 	// otherwise 0x100 | the v5 DISCONNECT reason code to send first.
@@ -242,6 +238,11 @@ func (c *Conn) run(ctx context.Context) {
 			}
 			cause = err
 			return
+		}
+		if c.takenOver.Load() {
+			// The session is another connection's now; what this client
+			// still sends is read and dropped until the close.
+			continue
 		}
 		if err := c.dispatch(ctx, &pk); err != nil {
 			// io.EOF / errClientDisconnect signals "this is a normal close" —
@@ -770,6 +771,10 @@ func (c *Conn) Shutdown() { c.shutdown() }
 // adopted by a new owner). Safe to call from outside the conn's goroutine.
 func (c *Conn) ShutdownForTakeover() {
 	c.takenOver.Store(true)
+	if c.protocol != mqttwire.ProtocolMQTT5 {
+		c.shutdown()
+		return
+	}
 	c.Disconnect(0x8E)
 }
 
