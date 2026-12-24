@@ -13,7 +13,7 @@ when that listener is off.
 apiVersion: v1
 kind: Pod
 metadata:
-  name: {{ include "pgmqtt.fullname" . }}-test-roundtrip
+  name: {{ include "pgmqtt.testPodName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}

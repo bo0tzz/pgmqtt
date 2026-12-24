@@ -127,7 +127,7 @@ OVERALL_START=$(date +%s)
 t1_vet()         { go vet ./...; }
 t1_test_race()   { use_envtest; go test ./... -count=1 -race -timeout 10m; }
 
-# Phases run in subshells, so each one that runs the suite calls this.
+# Phases run in subshells, so each one that needs the binaries calls this.
 use_envtest() {
     [ -n "${KUBEBUILDER_ASSETS:-}" ] || KUBEBUILDER_ASSETS="$(bash scripts/envtest-assets.sh)"
     export KUBEBUILDER_ASSETS
@@ -156,7 +156,7 @@ govulncheck_phase() {
 # Shared with the CI helm-lint job (scripts/helm-check.sh) so the value
 # sets exercised locally and in CI can't drift apart.
 t1_helm_lint()     { bash scripts/helm-check.sh lint; }
-t1_helm_template() { bash scripts/helm-check.sh render; }
+t1_helm_template() { use_envtest; bash scripts/helm-check.sh render; }
 
 run_tier1() {
     phase "go vet"           t1_vet

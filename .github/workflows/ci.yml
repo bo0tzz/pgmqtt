@@ -58,9 +58,16 @@ jobs:
       - uses: azure/setup-helm@v5
         with:
           version: latest
-      - name: lint + render + strict parse
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: envtest binaries
+        run: echo "KUBEBUILDER_ASSETS=$(bash scripts/envtest-assets.sh)" >> "$GITHUB_ENV"
+      - name: lint + render + strict parse + apply
         # kustomize ships on ubuntu-latest; it strict-parses each render
-        # the way Flux's post-renderer does (issue #38).
+        # the way Flux's post-renderer does (issue #38). The renders are
+        # then applied to envtest's kube-apiserver.
         run: bash scripts/helm-check.sh
 
   conformance:

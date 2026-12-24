@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Prints the directory holding kube-apiserver and etcd for the operator's
-# envtest tests (TestAPIServer_*), downloading them on first use:
+# Prints the directory holding kube-apiserver, etcd and kubectl for the
+# operator's envtest tests (TestAPIServer_*) and for helm-check.sh,
+# downloading them on first use:
 #
 #   KUBEBUILDER_ASSETS="$(scripts/envtest-assets.sh)" go test ./internal/operator/
 
