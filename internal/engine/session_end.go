@@ -206,7 +206,9 @@ func (e *Engine) endSessionTx(ctx context.Context, s sessionEnd, holdWill bool) 
 		} else if _, err := tx.Exec(ctx,
 			// QoS 0 is not queued for a session with no connection, so what
 			// was queued for this one and not yet sent goes with it.
-			`DELETE FROM deliveries WHERE client_id=$1 AND qos=0 AND state=0`, s.ClientID); err != nil {
+			`DELETE FROM deliveries d USING sessions s
+			  WHERE d.client_id=$1 AND s.client_id=$1
+			    AND ((d.qos=0 AND d.state=0) OR d.session_generation <> s.generation)`, s.ClientID); err != nil {
 			return false, err
 		}
 	}

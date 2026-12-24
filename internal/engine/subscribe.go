@@ -295,8 +295,8 @@ func (c *Conn) queueRetained(ctx context.Context, topic string, payload []byte, 
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO deliveries(client_id, message_id, qos, state, retained)
-		VALUES ($1, $2, $3, 0, true)
+		INSERT INTO deliveries(client_id, message_id, qos, state, retained, session_generation)
+		SELECT $1, $2, $3, 0, true, generation FROM sessions WHERE client_id = $1
 	`, c.clientID, msgID, qos); err != nil {
 		return err
 	}

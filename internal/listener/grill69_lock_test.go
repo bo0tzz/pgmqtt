@@ -212,9 +212,9 @@ func TestGrill69DoubleOutageReapsLiveBroker(t *testing.T) {
 	}
 	reapedAfter := time.Since(secondLoss)
 
-	pk := observer.TryRead(1 * time.Second)
 	// Its seventh attempt, 19 s after the second loss, is inside the deadline.
 	proxy.refuse.Store(false)
+	pk := observer.TryRead(1 * time.Second)
 	waitLockHolders(t, mh, listeners[0], 1, 3*time.Second)
 	t.Logf("t+%5.1fs broker 0 holds its lock again; exits=%d", time.Since(t0).Seconds(), exits.Load())
 

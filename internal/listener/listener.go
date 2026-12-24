@@ -76,6 +76,16 @@ type Listener struct {
 	url       string
 	mtx       *metrics.Metrics
 	lockEpoch atomic.Uint64
+	// backend is the Postgres session behind conn. Only the run goroutine
+	// touches it after Start.
+	backend backendRef
+}
+
+// backendRef names one Postgres backend. The start time is there because
+// pids are reused.
+type backendRef struct {
+	pid   uint32
+	start time.Time
 }
 
 // LockEpoch counts how many times this listener has lost its advisory
@@ -102,7 +112,7 @@ func (l *Listener) SetMetrics(m *metrics.Metrics) { l.mtx = m }
 // lock is held and the LISTEN is registered.
 func Start(parentCtx context.Context, url string, eng *engine.Engine, logger *slog.Logger) (*Listener, error) {
 	id := uuid.New()
-	conn, err := dialAndRegister(parentCtx, url, id)
+	conn, backend, err := dialAndRegister(parentCtx, url, id, backendRef{})
 	if err != nil {
 		return nil, err
 	}
@@ -114,8 +124,9 @@ func Start(parentCtx context.Context, url string, eng *engine.Engine, logger *sl
 		eng:    eng,
 		url:    url,
 		cancel: cancel,
-		doneCh: make(chan struct{}),
-		conn:   conn,
+		doneCh:  make(chan struct{}),
+		conn:    conn,
+		backend: backend,
 	}
 	go l.run(ctx)
 	return l, nil
@@ -124,7 +135,25 @@ func Start(parentCtx context.Context, url string, eng *engine.Engine, logger *sl
 // dialAndRegister opens a fresh pgx conn, takes the per-broker advisory lock
 // (using the supplied id), and registers all three LISTEN channels. Caller
 // owns the returned conn's lifetime. Used by Start and by reconnect.
-func dialAndRegister(ctx context.Context, url string, id uuid.UUID) (*pgx.Conn, error) {
+//
+// prev is the backend of the session this one replaces. If Postgres never
+// heard that session end, its backend still holds the lock and nothing
+// but its own TCP timeouts would release it, so it is terminated first.
+func dialAndRegister(ctx context.Context, url string, id uuid.UUID, prev backendRef) (*pgx.Conn, backendRef, error) {
+	conn, err := dialAndLock(ctx, url, id, prev)
+	if err != nil {
+		return nil, backendRef{}, err
+	}
+	var me backendRef
+	if err := conn.QueryRow(ctx,
+		`SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()`).Scan(&me.pid, &me.start); err != nil {
+		_ = conn.Close(ctx)
+		return nil, backendRef{}, fmt.Errorf("identify backend: %w", err)
+	}
+	return conn, me, nil
+}
+
+func dialAndLock(ctx context.Context, url string, id uuid.UUID, prev backendRef) (*pgx.Conn, error) {
 	cfg, err := pgx.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse config: %w", db.ScrubURLError(err, url))
@@ -148,9 +177,27 @@ func dialAndRegister(ctx context.Context, url string, id uuid.UUID) (*pgx.Conn, 
 		return nil, fmt.Errorf("connect: %w", db.ScrubURLError(err, url))
 	}
 
+	if prev.pid != 0 {
+		if _, err := conn.Exec(ctx, `
+			SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+			 WHERE pid = $1 AND backend_start = $2 AND application_name = 'pgmqttd-listener'
+		`, prev.pid, prev.start); err != nil {
+			_ = conn.Close(ctx)
+			return nil, fmt.Errorf("terminate previous listener backend: %w", err)
+		}
+	}
 	if err := acquireBrokerLock(ctx, conn, id); err != nil {
 		_ = conn.Close(ctx)
 		return nil, err
+	}
+	// Committed before this function can succeed: a janitor that reads
+	// the same epoch twice knows no reconnect completed in between.
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO broker_locks(broker_id, epoch) VALUES ($1, nextval('broker_lock_epoch_seq'))
+		ON CONFLICT (broker_id) DO UPDATE SET epoch = EXCLUDED.epoch, taken_at = now()
+	`, id); err != nil {
+		_ = conn.Close(ctx)
+		return nil, fmt.Errorf("record lock epoch: %w", err)
 	}
 
 	if _, err := conn.Exec(ctx, `LISTEN `+pubChannel(id)); err != nil {
@@ -304,8 +351,9 @@ func (l *Listener) reconnect(ctx context.Context) bool {
 		if dctx.Err() != nil {
 			return false
 		}
-		newConn, err := dialAndRegister(dctx, l.loadURL(), l.uuid)
+		newConn, backend, err := dialAndRegister(dctx, l.loadURL(), l.uuid, l.backend)
 		if err == nil {
+			l.backend = backend
 			l.mu.Lock()
 			l.conn = newConn
 			l.mu.Unlock()

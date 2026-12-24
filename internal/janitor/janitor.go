@@ -153,6 +153,9 @@ type suspect struct {
 	since   time.Time
 	last    time.Time
 	samples int
+	// epoch is the broker's lock epoch when the run started. A different
+	// one means the broker held its lock at some point since.
+	epoch int64
 }
 
 // Run loops until ctx is cancelled, running Tick every interval on this Pod.
@@ -795,7 +798,7 @@ func (j *Janitor) findDeadBrokerCandidates(ctx context.Context) ([]uuid.UUID, er
 // has noticed its session died. The epoch is read after that check: a new
 // listener session cannot exist without the epoch having moved first.
 func (j *Janitor) ownLockUnbroken(ctx context.Context) (bool, error) {
-	free, err := j.brokerLockFree(ctx, j.eng.BrokerID())
+	free, _, err := j.brokerLockFree(ctx, j.eng.BrokerID())
 	if err != nil {
 		// We can't vouch for our own lock, so nothing observed so far
 		// can be carried across this tick.
@@ -832,12 +835,16 @@ func (j *Janitor) ownLockUnbroken(ctx context.Context) (bool, error) {
 // a live broker's lock stranded on a pooled connection; and being shared,
 // janitors probing the same broker don't read each other as the owner.
 // It still conflicts with the owner's exclusive lock, which is the point.
-func (j *Janitor) brokerLockFree(ctx context.Context, brokerID uuid.UUID) (bool, error) {
+//
+// Also returns the broker's lock epoch, 0 for a broker that records none.
+func (j *Janitor) brokerLockFree(ctx context.Context, brokerID uuid.UUID) (bool, int64, error) {
 	var free bool
-	err := j.pool.QueryRow(ctx,
-		`SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))`,
-		brokerLockPrefix+brokerID.String()).Scan(&free)
-	return free, err
+	var epoch int64
+	err := j.pool.QueryRow(ctx, `
+		SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, 0)),
+		       COALESCE((SELECT epoch FROM broker_locks WHERE broker_id = $2), 0)`,
+		brokerLockPrefix+brokerID.String(), brokerID).Scan(&free, &epoch)
+	return free, epoch, err
 }
 
 // releaseBrokerLock gives back a lock taken with pg_try_advisory_lock on
@@ -869,7 +876,7 @@ func (j *Janitor) handleDeadBroker(ctx context.Context, brokerID uuid.UUID) (cla
 	if brokerID == j.eng.BrokerID() {
 		return false, nil
 	}
-	free, err := j.brokerLockFree(ctx, brokerID)
+	free, epoch, err := j.brokerLockFree(ctx, brokerID)
 	if err != nil {
 		j.clearSuspect(brokerID)
 		return false, err
@@ -880,14 +887,14 @@ func (j *Janitor) handleDeadBroker(ctx context.Context, brokerID uuid.UUID) (cla
 	}
 	// The clock reads after the probe: the tick may have waited a long
 	// time for a pool connection, and none of that wait was observation.
-	freeFor, samples := j.observeFree(brokerID, j.nowFn())
+	freeFor, samples := j.observeFree(brokerID, j.nowFn(), epoch)
 	if freeFor < j.deadBrokerGrace {
 		return false, nil
 	}
 	if j.deadBrokerGrace > 0 && samples < minDeadBrokerSamples {
 		return false, nil
 	}
-	return j.reapBroker(ctx, brokerID, freeFor)
+	return j.reapBroker(ctx, brokerID, freeFor, epoch)
 }
 
 // maxProbeGap is the longest two consecutive probes of a suspect may be
@@ -907,7 +914,7 @@ func (j *Janitor) maxProbeGap() time.Duration {
 // the unlock lands on the same Postgres session that holds the lock —
 // going through pool.Exec for both lets pgxpool route them to different
 // conns and the unlock becomes a no-op.
-func (j *Janitor) reapBroker(ctx context.Context, brokerID uuid.UUID, freeFor time.Duration) (claimed bool, err error) {
+func (j *Janitor) reapBroker(ctx context.Context, brokerID uuid.UUID, freeFor time.Duration, epoch int64) (claimed bool, err error) {
 	conn, err := j.acquireTimed(ctx)
 	if err != nil {
 		return false, err
@@ -924,6 +931,17 @@ func (j *Janitor) reapBroker(ctx context.Context, brokerID uuid.UUID, freeFor ti
 		return false, nil
 	}
 	defer releaseBrokerLock(ctx, conn, lockKey)
+	// The broker writes its epoch while holding the lock we now hold, so
+	// this read is final: the probe's own read could have been overtaken.
+	var epochNow int64
+	if err := conn.QueryRow(ctx,
+		`SELECT COALESCE((SELECT epoch FROM broker_locks WHERE broker_id = $1), 0)`, brokerID).Scan(&epochNow); err != nil {
+		return false, err
+	}
+	if epochNow != epoch {
+		j.clearSuspect(brokerID)
+		return false, nil
+	}
 	j.logger.Warn("reaping dead broker", "broker", brokerID, "lock_free_for", freeFor)
 
 	// Holding the lock alone isn't enough to count as a claim: a second
@@ -936,13 +954,14 @@ func (j *Janitor) reapBroker(ctx context.Context, brokerID uuid.UUID, freeFor ti
 // observeFree records a probe at time at that found brokerID's lock free,
 // and returns how long the current unbroken run of such probes spans and
 // how many probes are in it.
-func (j *Janitor) observeFree(brokerID uuid.UUID, at time.Time) (time.Duration, int) {
+func (j *Janitor) observeFree(brokerID uuid.UUID, at time.Time, epoch int64) (time.Duration, int) {
 	maxGap := j.maxProbeGap()
 	j.suspectsMu.Lock()
 	s, ok := j.suspects[brokerID]
+	reheld := ok && s.epoch != epoch
 	restarted := ok && at.Sub(s.last) > maxGap
-	if !ok || restarted {
-		s = suspect{since: at}
+	if !ok || restarted || reheld {
+		s = suspect{since: at, epoch: epoch}
 	}
 	s.last = at
 	s.samples++
@@ -950,6 +969,8 @@ func (j *Janitor) observeFree(brokerID uuid.UUID, at time.Time) (time.Duration, 
 	j.suspectsMu.Unlock()
 	if j.deadBrokerGrace > 0 {
 		switch {
+		case reheld:
+			j.logger.Info("broker held its lock between two probes; restarting its clock", "broker", brokerID)
 		case restarted:
 			j.logger.Info("gap between dead-broker probes too long; restarting its clock",
 				"broker", brokerID, "max_gap", maxGap)

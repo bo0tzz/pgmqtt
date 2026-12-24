@@ -169,6 +169,7 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 		       COALESCE(sm.sub_ids, '{}'::int[]) AS sub_ids,
 		       COALESCE(sm.retain_as_published, false) AS retain_as_published
 		  FROM deliveries d
+		  JOIN sessions sess ON sess.client_id = d.client_id
 		  JOIN messages m ON m.id = d.message_id
 		  LEFT JOIN LATERAL (
 		    SELECT array_agg(sub.subscription_id ORDER BY sub.subscription_id)
@@ -181,6 +182,7 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 		 WHERE d.client_id = $1
 		   AND d.state = 0
 		   AND ($2 OR d.qos = 0)
+		   AND (d.session_generation IS NULL OR d.session_generation = sess.generation)
 		 ORDER BY d.id
 		 LIMIT $3
 	`, c.clientID, canQoS1, drainBatchSize)

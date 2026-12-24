@@ -610,6 +610,9 @@ func deleteSessionState(ctx context.Context, tx pgx.Tx, clientID string) error {
 		`DELETE FROM subscriptions WHERE client_id=$1`,
 		`DELETE FROM deliveries WHERE client_id=$1`,
 		`DELETE FROM inbound_qos2 WHERE client_id=$1`,
+		// In the transaction that removes the subscriptions: a publish
+		// sees either the old generation with them or the new one without.
+		`UPDATE sessions SET generation = nextval('session_generation_seq') WHERE client_id=$1`,
 	} {
 		if _, err := tx.Exec(ctx, q, clientID); err != nil {
 			return err
