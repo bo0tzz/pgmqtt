@@ -143,8 +143,8 @@ type Config struct {
 	// every-tick". 0 leaves the janitor's own default (1s).
 	JanitorInterval time.Duration
 
-	// SlowStageLogMs gates a structured WARN log whenever any publish/
-	// delivery/pgx-acquire stage observation exceeds this many ms. The
+	// SlowStageLogMs gates a structured WARN log whenever any connect/
+	// publish/delivery/pgx-acquire stage observation exceeds this many ms. The
 	// histograms already capture the distribution; this surfaces the
 	// specific events behind a p99 spike so operators can correlate a
 	// slow observation with what was happening (which message, which

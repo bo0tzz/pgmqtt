@@ -241,7 +241,7 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 	}
 
 	// Take ownership in a single transaction.
-	prevBroker, prevToken, newSession, err := c.takeOwnership(ctx, pk)
+	prevBroker, prevToken, newSession, err := c.takeOwnershipAndRegister(ctx, pk)
 	if err != nil {
 		return c.dropConnectOnInfraError("take ownership", err)
 	}
@@ -260,21 +260,13 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 		}
 	}
 
-	// Register this Conn locally; if the prior owner was *us*, close it.
-	// Mark the prior conn as taken-over so its finish suppresses
-	// will firing — same-pod takeover is also a session migration, not
-	// the client dying (MQTT-3.1.2.5).
-	if prev := c.eng.registerConn(c.clientID, c); prev != nil {
-		prev.takenOver.Store(true)
-		prev.shutdown()
-	}
-
 	// Clean-start drops any persisted state from a prior session, and
 	// in any case we cancel pending will + session-expiry timers (the
 	// client beat the timer to reconnect). All three writes share one
 	// tx so a partial failure can't leave (e.g.) orphan subscriptions
 	// after a "session is gone" CONNACK or, conversely, the prior
 	// will_fire_at active after a successful clean reconnect.
+	cleanupStart := time.Now()
 	tx, err := c.eng.beginTxTimed(ctx, pgx.TxOptions{})
 	if err != nil {
 		return c.dropConnectOnInfraError("session cleanup", err)
@@ -293,6 +285,7 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 	if err := tx.Commit(ctx); err != nil {
 		return c.dropConnectOnInfraError("session cleanup", err)
 	}
+	c.eng.logSlowStage("connect", "session_cleanup", time.Since(cleanupStart), "client", c.clientID)
 
 	sessionPresent := !c.cleanStart && !newSession
 
@@ -459,6 +452,33 @@ func authReasonLabel(reason byte) string {
 	}
 }
 
+// takeOwnershipAndRegister takes the sessions row and then registers this
+// Conn locally, in the same order as any other CONNECT for the client on
+// this broker (see lockConnect).
+func (c *Conn) takeOwnershipAndRegister(ctx context.Context, pk *packets.Packet) (prevBroker uuid.UUID, prevToken uuid.UUID, newSession bool, err error) {
+	unlock := c.eng.lockConnect(c.clientID)
+	defer unlock()
+
+	start := time.Now()
+	prevBroker, prevToken, newSession, err = c.takeOwnership(ctx, pk)
+	c.eng.logSlowStage("connect", "take_ownership", time.Since(start), "client", c.clientID)
+	if err != nil {
+		return uuid.Nil, uuid.Nil, false, err
+	}
+	if hook := c.eng.afterOwnership; hook != nil {
+		hook(c.clientID)
+	}
+	// If the prior owner was this broker, close its Conn. Marked as
+	// taken over so that its finish suppresses the will: a same-pod
+	// takeover is also a session migration, not the client dying
+	// (MQTT-3.1.2.5).
+	if prev := c.eng.registerConn(c.clientID, c); prev != nil {
+		prev.takenOver.Store(true)
+		prev.shutdown()
+	}
+	return prevBroker, prevToken, newSession, nil
+}
+
 // takeOwnership performs the CONNECT take-over upsert. Returns the previous
 // broker_id (uuid.Nil if first session), the previous session_token (uuid.Nil
 // if no prior session), and whether this is a brand-new row.
@@ -478,33 +498,65 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 	}
 	defer tx.Rollback(ctx)
 
+	expiry := defaultExpiryFor(pk)
+	var willPayload []byte
+	if c.willTopic != "" {
+		willPayload = c.willPayload
+	}
+
 	var existed bool
 	var existingBroker *uuid.UUID
 	var existingToken *uuid.UUID
+	var newToken uuid.UUID
 	// expired and will_due are the janitor's tests (expireSessions,
 	// fireDueWill, repairSessions) on the clock that wrote the times, so
 	// CONNECT and the janitor agree whichever reaches the row first.
 	var connected, expired, willDue, hasWill bool
-	err = tx.QueryRow(ctx, `
-		SELECT broker_id, session_token, connected,
-		       COALESCE(session_expires_at <= now(), false) OR COALESCE(expiry_interval = 0, false),
-		       COALESCE(will_fire_at <= now(), true),
-		       will_topic IS NOT NULL
-		  FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
-		Scan(&existingBroker, &existingToken, &connected, &expired, &willDue, &hasWill)
-	switch err {
-	case nil:
-		existed = true
-		if existingBroker != nil {
-			prevBroker = *existingBroker
+	for {
+		err = tx.QueryRow(ctx, `
+			SELECT broker_id, session_token, connected,
+			       COALESCE(session_expires_at <= now(), false) OR COALESCE(expiry_interval = 0, false),
+			       COALESCE(will_fire_at <= now(), true),
+			       will_topic IS NOT NULL
+			  FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
+			Scan(&existingBroker, &existingToken, &connected, &expired, &willDue, &hasWill)
+		if err == nil {
+			existed = true
+			break
 		}
-		if existingToken != nil {
-			prevToken = *existingToken
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, uuid.Nil, false, err
 		}
-	case pgx.ErrNoRows:
-		existed = false
-	default:
-		return uuid.Nil, uuid.Nil, false, err
+		// FOR UPDATE locks nothing when there is no row, so two CONNECTs
+		// for a new client can both get here. The INSERT of the second
+		// waits for the first to commit and then inserts nothing; the row
+		// is there for its next SELECT.
+		err = tx.QueryRow(ctx, `
+			INSERT INTO sessions
+			    (client_id, broker_id, connected, protocol_version, clean_start, expiry_interval,
+			     will_topic, will_payload, will_qos, will_retain, will_delay, will_properties,
+			     session_token)
+			VALUES ($1, $2, true, $3, $4, $5, $6, $7, $8, $9, $10, $11, gen_random_uuid())
+			ON CONFLICT (client_id) DO NOTHING
+			RETURNING session_token
+		`,
+			c.clientID, self, c.protocol, c.cleanStart, expiry,
+			nullStr(c.willTopic), willPayload, nullByte(c.willQoS, c.willTopic != ""),
+			nullBool(c.willRetain, c.willTopic != ""), willDelaySeconds(pk),
+			nullJSON(c.willProps),
+		).Scan(&newToken)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, uuid.Nil, false, err
+		}
+	}
+	if existingBroker != nil {
+		prevBroker = *existingBroker
+	}
+	if existingToken != nil {
+		prevToken = *existingToken
 	}
 
 	// A connected row is not judged: AttestOwnedSessions restores
@@ -534,14 +586,6 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 		}
 	}
 
-	expiry := defaultExpiryFor(pk)
-
-	var willPayload []byte
-	if c.willTopic != "" {
-		willPayload = c.willPayload
-	}
-
-	var newToken uuid.UUID
 	if existed {
 		err = tx.QueryRow(ctx, `
 			UPDATE sessions SET
@@ -569,23 +613,9 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 			nullBool(c.willRetain, c.willTopic != ""), willDelaySeconds(pk),
 			nullJSON(c.willProps),
 		).Scan(&newToken)
-	} else {
-		err = tx.QueryRow(ctx, `
-			INSERT INTO sessions
-			    (client_id, broker_id, connected, protocol_version, clean_start, expiry_interval,
-			     will_topic, will_payload, will_qos, will_retain, will_delay, will_properties,
-			     session_token)
-			VALUES ($1, $2, true, $3, $4, $5, $6, $7, $8, $9, $10, $11, gen_random_uuid())
-			RETURNING session_token
-		`,
-			c.clientID, self, c.protocol, c.cleanStart, expiry,
-			nullStr(c.willTopic), willPayload, nullByte(c.willQoS, c.willTopic != ""),
-			nullBool(c.willRetain, c.willTopic != ""), willDelaySeconds(pk),
-			nullJSON(c.willProps),
-		).Scan(&newToken)
-	}
-	if err != nil {
-		return uuid.Nil, uuid.Nil, false, err
+		if err != nil {
+			return uuid.Nil, uuid.Nil, false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, uuid.Nil, false, err
