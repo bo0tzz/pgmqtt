@@ -40,6 +40,8 @@ import (
 const (
 	finalizerName     = "pgmqtt.io/user"
 	credentialsSuffix = "-mqtt-credentials"
+
+	secretVersionPrefix = "2/"
 )
 
 // UserReconciler reconciles User objects into rows in the users table and
@@ -376,11 +378,16 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 // secretVersion identifies one revision of a Secret object. Two reads that
 // return the same value saw the same content; nothing about the content can
 // be derived from it.
+//
+// The prefix sets it apart from the bare uid/resourceVersion of 0.3.0, which
+// could record Ready=True over a row it had not checked against a changed
+// passwordSecretRef.key. A status written then never matches, so its row is
+// compared once.
 func secretVersion(secret *corev1.Secret) string {
 	if secret.ResourceVersion == "" {
 		return ""
 	}
-	return string(secret.UID) + "/" + secret.ResourceVersion
+	return secretVersionPrefix + string(secret.UID) + "/" + secret.ResourceVersion
 }
 
 // patchStatus writes the status changes made to user since before was

@@ -171,3 +171,38 @@ func TestReconcile_ReadyTransitionTimeKeptAcrossSpecChange(t *testing.T) {
 		t.Errorf("lastTransitionTime moved from %s to %s though Ready stayed True", since, c.LastTransitionTime)
 	}
 }
+
+// 0.3.0 recorded Ready=True at the new generation without rewriting the row
+// when only the key changed. The status it left must not be trusted.
+func TestReconcile_KeySwitchIgnoredBeforeUpgradeIsRepaired(t *testing.T) {
+	t.Parallel()
+	pool := dbtest.FreshPool(t)
+	r, cli := newTestReconciler(t, pool, keyUser("old"), twoKeySecret())
+	settle(t, r, "mqtt", "u")
+
+	ctx := context.Background()
+	u := getUser(t, cli, "mqtt", "u")
+	u.Spec.PasswordSecretRef.Key = "new"
+	if err := cli.Update(ctx, &u); err != nil {
+		t.Fatal(err)
+	}
+	var sec corev1.Secret
+	if err := cli.Get(ctx, types.NamespacedName{Namespace: "mqtt", Name: "creds"}, &sec); err != nil {
+		t.Fatal(err)
+	}
+	u.Status.ObservedSecretVersion = string(sec.UID) + "/" + sec.ResourceVersion
+	if err := cli.Status().Update(ctx, &u); err != nil {
+		t.Fatal(err)
+	}
+	u = getUser(t, cli, "mqtt", "u")
+	if c := readyCondition(u); c.Status != metav1.ConditionTrue || c.ObservedGeneration != u.Generation {
+		t.Fatalf("setup: Ready=%s observedGeneration=%d, want True at generation %d", c.Status, c.ObservedGeneration, u.Generation)
+	}
+
+	if _, err := reconcileUser(r, "mqtt", "u"); err != nil {
+		t.Fatal(err)
+	}
+	if !rowVerifies(t, pool, "u", "new-pw") {
+		t.Error("row still holds the old key's password")
+	}
+}
