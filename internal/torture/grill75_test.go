@@ -260,45 +260,56 @@ func uid(p string) string {
 	return fmt.Sprintf("%s-%d-%d", p, time.Now().UnixNano()%1e9, uidN)
 }
 
-// TestGrill75CleanLeave: a client sends DISCONNECT on broker 1 and its
-// CONNECT on broker 2 right behind it, on a connection opened beforehand.
-// How often does the CONNECT find the row still connected, and publish
-// the will the DISCONNECT discarded?
+// TestGrill75CleanLeave: a client sends DISCONNECT on broker 1 and then
+// connects again. How often does the CONNECT find the row still connected
+// and publish the will the DISCONNECT discarded? "racing" sends the CONNECT
+// on a connection opened beforehand, right behind the DISCONNECT;
+// "reconnect" closes the socket and dials, as a client library does.
 func TestGrill75CleanLeave(t *testing.T) {
 	const rounds = 1500
 	prefix := uid("cl")
-	count, all, stop := payloads(t, prefix)
+	count, _, stop := payloads(t, prefix)
 	defer stop()
-	for _, sameBroker := range []bool{false, true} {
-		for _, expiry := range []uint32{3600, 0} {
-			published := 0
-			for i := 0; i < rounds; i++ {
-				id := fmt.Sprintf("%s-%v-%d-%d", prefix, sameBroker, expiry, i)
-				c, _ := Connect(t, B1, Opts{ID: id, Clean: true, Props: se(expiry), Will: will(prefix+"/"+id, id, 0)})
-				addr := B2
-				if sameBroker {
-					addr = B1
+	for _, racing := range []bool{true, false} {
+		for _, sameBroker := range []bool{false, true} {
+			for _, expiry := range []uint32{3600, 0} {
+				var ids []string
+				for i := 0; i < rounds; i++ {
+					id := fmt.Sprintf("%s-%v-%v-%d-%d", prefix, racing, sameBroker, expiry, i)
+					ids = append(ids, id)
+					c, _ := Connect(t, B1, Opts{ID: id, Clean: true, Props: se(expiry), Will: will(prefix+"/"+id, id, 0)})
+					addr := B2
+					if sameBroker {
+						addr = B1
+					}
+					bye := &packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Disconnect}}
+					var c2 *Client
+					if racing {
+						c2 = wrap(t, rawDial(t, addr), 5)
+						pk := &packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Connect}, ProtocolVersion: 5}
+						pk.Connect.ProtocolName = []byte("MQTT")
+						pk.Connect.ClientIdentifier = id
+						pk.Properties = se(expiry)
+						c.Send(bye)
+						c2.Send(pk)
+						if ack := c2.Recv(5 * time.Second); ack == nil {
+							t.Fatalf("%s: no CONNACK", id)
+						}
+						c.Kill()
+					} else {
+						c.Send(bye)
+						c.Kill()
+						c2, _ = Connect(t, addr, Opts{ID: id, Props: se(expiry)})
+					}
+					c2.Disconnect()
 				}
-				c2 := wrap(t, rawDial(t, addr), 5)
-				pk := &packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Connect}, ProtocolVersion: 5}
-				pk.Connect.ProtocolName = []byte("MQTT")
-				pk.Connect.ClientIdentifier = id
-				pk.Properties = se(expiry)
-				c.Send(&packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Disconnect}})
-				c2.Send(pk)
-				if ack := c2.Recv(5 * time.Second); ack == nil {
-					t.Fatalf("%s: no CONNACK", id)
+				time.Sleep(time.Second)
+				published := 0
+				for _, id := range ids {
+					published += count(id)
 				}
-				c.Kill()
-				c2.Disconnect()
+				t.Logf("racing=%v same broker=%v expiry=%d: discarded will published in %d of %d rounds", racing, sameBroker, expiry, published, rounds)
 			}
-			time.Sleep(time.Second)
-			for p := range all() {
-				if count(p) > 0 && len(p) > len(prefix) && p[:len(prefix)] == prefix {
-					published++
-				}
-			}
-			t.Logf("same broker=%v expiry=%d: discarded wills published so far (cumulative) %d of %d rounds", sameBroker, expiry, published, rounds)
 		}
 	}
 }
