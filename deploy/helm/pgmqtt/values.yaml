@@ -132,6 +132,9 @@ serviceMonitor:
 ## `<fullname>-metrics`, which is always ClusterIP whatever service.type
 ## is: the HTTP server has no authentication and no connection limit, so
 ## it must not be reachable wherever MQTT is.
+## A fullname longer than 55 characters is cut to 55 before the suffix,
+## so read the name from the cluster rather than deriving it:
+##   kubectl get svc -l pgmqtt.io/scrape-job
 ##
 ## enabled=false removes that Service, takes the port out of the
 ## NetworkPolicy ingress rule and drops the ServiceMonitor, but while HTTP

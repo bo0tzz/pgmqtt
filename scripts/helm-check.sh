@@ -237,6 +237,9 @@ renders() {
     has long-name "value: \"$x53-operator\""
     # So does the metrics Service name: 63 characters with its suffix.
     service_has long-name "$x53-y-metrics" 'name: metrics'
+    refuses metrics-name-collision "would get the broker Service's name" \
+        --set database.url='postgres://x/y' \
+        --set fullnameOverride="$x53-y-metrics"
     lacks overrides 'initialDelaySeconds: 5'
     lacks overrides 'initialDelaySeconds: 2'
 
