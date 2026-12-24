@@ -790,52 +790,34 @@ func (c *Conn) finish(cause error) {
 	}
 }
 
-// handleGracefulDisconnect implements MQTT-3.14 (v3.1.1) and v5 normal
-// disconnect: the will is dropped (must not be sent) unless the v5 reason
-// code is 0x04 ("Disconnect with Will Message"), the session may persist
-// or be cleaned per cleanStart.
+// handleGracefulDisconnect handles the client's DISCONNECT. It discards
+// the will if this is a normal disconnection: any v3.1.1 DISCONNECT, and
+// v5 reason code 0x00 only [MQTT-3.14.4-3]. With any other reason code
+// the connection ends without one, and the will is published.
 func (c *Conn) handleGracefulDisconnect(_ context.Context, pk *packets.Packet) error {
-	// [MQTT-3.14.4-3]: v5 DISCONNECT with reason 0x04 means "publish the
-	// will" — leave c.willTopic intact so finish publishes it. Every
-	// other reason (0x00 success, 0x82 protocol error from server, etc.)
-	// means "suppress the will". v3.1.1 has no reason codes; spec is
-	// "suppress on graceful DISCONNECT", which is the default behavior.
-	suppressWill := true
-	if c.protocol == mqttwire.ProtocolMQTT5 && pk.ReasonCode == 0x04 {
-		suppressWill = false
-	}
-	if suppressWill {
-		c.willTopic = ""
-	}
-	// v5 [MQTT-3.14.2.2.2]: a DISCONNECT may override SessionExpiryInterval.
-	// Per spec, the server treats the packet as a Protocol Error if the
-	// original CONNECT had SessionExpiryInterval=0 (or was absent — spec
-	// default is 0) and DISCONNECT supplies non-zero. Treat nil
-	// (sessionExpiry property absent on CONNECT) the same as 0 so a
-	// client can't sneak an extension by simply omitting the property.
-	if c.protocol == mqttwire.ProtocolMQTT5 && pk.Properties.SessionExpiryIntervalFlag {
+	v5 := c.protocol == mqttwire.ProtocolMQTT5
+	if v5 && pk.Properties.SessionExpiryIntervalFlag {
 		v := pk.Properties.SessionExpiryInterval
-		current := uint32(0)
-		if c.sessionExpiry != nil {
-			current = *c.sessionExpiry
-		}
-		invalidIncrease := current == 0 && v != 0
-		if invalidIncrease {
-			// [MQTT-3.14.2.2.2]: extending SessionExpiry from 0 is a
-			// Protocol Error. Surface it as DISCONNECT 0x82 so the
-			// client doesn't silently believe the extension stuck —
-			// previously we just dropped the update with no signal.
+		// An absent Session Expiry Interval at CONNECT is 0.
+		if v != 0 && (c.sessionExpiry == nil || *c.sessionExpiry == 0) {
+			// A Protocol Error, and "not a valid DISCONNECT packet": it
+			// changes nothing, the will included.
 			_ = c.write(&packets.Packet{
 				FixedHeader: packets.FixedHeader{Type: packets.Disconnect},
-				ReasonCode:  0x82, // Protocol Error
+				ReasonCode:  0x82,
 			})
-		} else {
-			c.sessionExpiry = &v
+			return errInvalidDisconnect
 		}
+		c.sessionExpiry = &v
+	}
+	if !v5 || pk.ReasonCode == 0x00 {
+		c.willTopic = ""
 	}
 	c.gracefulRequested.Store(true)
 	return errClientDisconnect
 }
+
+var errInvalidDisconnect = errors.New("DISCONNECT raises the Session Expiry Interval from 0")
 
 // handlePuback / handlePubrec / handlePubrel / handlePubcomp — receiver-side
 // acknowledgement of QoS>0 deliveries this Pod sent.

@@ -200,3 +200,45 @@ func TestGrill71ReconnectElsewhere(t *testing.T) {
 		t.Logf("%-28s after the old broker's sweep: will published=%v", id, will)
 	}
 }
+
+// TestLossyFailover71: the clients leave while Postgres is up and
+// the end of each session is recorded, on a primary whose standby has
+// stopped receiving. The standby is then promoted, so the rows are back
+// as they were while the clients were connected. Needs the standby
+// (pgha.sh rebuild) and brokers started with both hosts in their URL.
+func TestLossyFailover71(t *testing.T) {
+	base := uid("g71f")
+	type conn struct {
+		c *Client
+		l leaver
+	}
+	var conns []conn
+	for bi, addr := range []string{B1, B2} {
+		for _, l := range leavers() {
+			o := l.opts
+			o.ID = base + "-" + l.name + "-" + string(rune('1'+bi))
+			o.KA = 600
+			o.Will = &packets.Packet{TopicName: base + "/will/" + o.ID, Payload: []byte("offline"),
+				FixedHeader: packets.FixedHeader{Qos: 1, Retain: true}}
+			c, _ := Connect(t, addr, o)
+			c.Sub(1, base+"/data/"+o.ID)
+			conns = append(conns, conn{c, l})
+		}
+	}
+	time.Sleep(time.Second)
+	out, err := exec.Command("/workspace/tmp/pgha.sh", "cut").CombinedOutput()
+	t.Logf("cut: %s (%v)", strings.TrimSpace(string(out)), err)
+	for _, x := range conns {
+		if x.l.leave != nil {
+			x.c.Send(x.l.leave)
+		}
+		x.c.Kill()
+	}
+	time.Sleep(500 * time.Millisecond)
+	t.Logf("on the old primary, sessions still owned: %s",
+		q(t, `SELECT count(*)::text FROM sessions WHERE client_id LIKE $1 AND broker_id IS NOT NULL`, base+"-%"))
+	out, err = exec.Command("/workspace/tmp/pgha.sh", "failover", "immediate").CombinedOutput()
+	t.Logf("failover: %s (%v)", strings.TrimSpace(string(out)), err)
+	time.Sleep(40 * time.Second)
+	checkLeavers(t, base, 2)
+}

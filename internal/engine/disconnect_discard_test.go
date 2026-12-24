@@ -216,3 +216,58 @@ func TestDisconnectExpiryAppliedLater(t *testing.T) {
 		}
 	})
 }
+
+func willPublishedAfter(t *testing.T, disconnect func(*packets.Packet)) bool {
+	t.Helper()
+	mh := enginetest.NewMultiHarness(t, 1, nil)
+	pod := mh.Pods[0]
+	c := pod.Connect(t, "leaver", withRetainedWill("leaver/state"))
+	c.Disconnect(t, disconnect)
+	deadline := time.Now().Add(5 * time.Second)
+	for snapshotSession(t, mh, "leaver").exists {
+		if time.Now().After(deadline) {
+			t.Fatal("session not ended after DISCONNECT")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return retainedPayload(t, mh, "leaver/state") == "offline"
+}
+
+// TestOnlyNormalDisconnectDiscardsWill: v5 discards the will on reason
+// code 0x00 and on no other [MQTT-3.1.2-8], [MQTT-3.14.4-3].
+func TestOnlyNormalDisconnectDiscardsWill(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		reason byte
+		want   bool
+	}{
+		{"0x00", 0x00, false},
+		{"0x04", 0x04, true},
+		{"0x80", 0x80, true},
+		{"0x81", 0x81, true},
+		{"0x93", 0x93, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := willPublishedAfter(t, func(p *packets.Packet) { p.ReasonCode = tc.reason })
+			if got != tc.want {
+				t.Errorf("DISCONNECT %s: will published = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestInvalidDisconnectKeepsWill: a DISCONNECT that raises the Session
+// Expiry Interval from 0 is a Protocol Error and not a DISCONNECT, so it
+// discards nothing.
+func TestInvalidDisconnectKeepsWill(t *testing.T) {
+	t.Parallel()
+	got := willPublishedAfter(t, func(p *packets.Packet) {
+		p.Properties.SessionExpiryInterval = 60
+		p.Properties.SessionExpiryIntervalFlag = true
+	})
+	if !got {
+		t.Error("will discarded by a DISCONNECT that is a Protocol Error")
+	}
+}
