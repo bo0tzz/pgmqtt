@@ -12,7 +12,7 @@ Short version:
 
 | Tier  | When to run                       | Wall clock (local; CI)   | Run command                                       |
 |-------|-----------------------------------|--------------------------|---------------------------------------------------|
-| tier1 | After every code change           | ~20s; 3–5m               | `make validate TIER=tier1`                        |
+| tier1 | After every code change           | ~1m; 3–5m                | `make validate TIER=tier1`                        |
 | tier2 | Before commit / before PR         | ~7m; 10–12m              | `make validate TIER=tier2 PAHO=/tmp/paho-testing` |
 | tier3 | Before tag (CI runs it weekly)    | ~18m                     | `make validate TIER=tier3 PAHO=/tmp/paho-testing` |
 

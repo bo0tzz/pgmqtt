@@ -25,7 +25,7 @@ green tier always means they ran.
 
 The operator's `TestAPIServer_*` tests start a kube-apiserver and etcd
 with controller-runtime's envtest. `scripts/envtest-assets.sh` downloads
-the two binaries (Kubernetes 1.38.0, about 60 MB, kept in
+the binaries (Kubernetes 1.38.0, about 180 MB unpacked, kept in
 setup-envtest's own cache directory) and prints where they are;
 `validate.sh` passes that to the suite as `KUBEBUILDER_ASSETS`, unless
 the variable is already set. Without the binaries those tests skip,
@@ -38,10 +38,16 @@ phase (about 5 s once installed); CI runs it as its own job.
 
 Wall clock: **≈15–20 s** local, **3–5 min** on a CI runner.
 
+These figures and the table's are from before the operator's envtest tests
+ran here. Those make the operator package the slowest in the suite
+(about 30 s on its own, 43 s under `-race` in a small container), so
+expect `make test-race` and both totals to be longer by roughly that,
+here and in the tier 2 and tier 3 prefixes.
+
 | Phase            | Local | CI     | What it runs                                           |
 |------------------|-------|--------|--------------------------------------------------------|
 | `go vet`         | ~1s   | 1–2m   | `go vet ./...`                                         |
-| `envtest binaries` | ENVLOCAL | ENVCI | `scripts/envtest-assets.sh`: builds setup-envtest and downloads kube-apiserver and etcd, or finds them already there |
+| `envtest binaries` | <1s | not yet measured | `scripts/envtest-assets.sh`: finds kube-apiserver and etcd, or on the first run builds setup-envtest and downloads them |
 | `make test-race` | 14–17s | 2–3m   | `go test ./... -count=1 -race -timeout 10m`: the whole suite, including every database-backed test |
 | `helm lint`      | <1s   | <1s    | `scripts/helm-check.sh lint`                           |
 | `helm template`  | a few s | a few s | `scripts/helm-check.sh render`: renders the chart at its Kubernetes floor (1.30) under a couple of dozen value sets, strict-parses each with `kustomize build`, asserts on the content of several, and checks that the combinations the chart must refuse are refused with the right error |
