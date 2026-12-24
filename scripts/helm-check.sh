@@ -13,6 +13,15 @@
 # the wrong content, so those renders also assert on their output, and
 # combinations the chart must reject are checked to fail for that reason.
 #
+# Neither catches an object the API server would refuse (a field with the
+# wrong type, two fields that exclude each other, a list with a repeated
+# key), so with KUBEBUILDER_ASSETS set every render is also applied, as a
+# server-side dry run, to envtest's kube-apiserver. Without it that step
+# is skipped, or fails where a skip must not pass for green (CI,
+# scripts/validate.sh):
+#
+#   KUBEBUILDER_ASSETS="$(scripts/envtest-assets.sh)" scripts/helm-check.sh
+#
 # Used by scripts/validate.sh (tier1) and the CI helm-lint job, so the set
 # of value combinations exercised is the same in both places.
 #
@@ -55,7 +64,162 @@ render() {
             return 1
         fi
     done
-    echo "helm-check: $name OK ($(grep -c '^kind:' "$dir/rendered.yaml") objects)"
+    local applied=""
+    if [ -n "$APISERVER_DIR" ]; then
+        api_apply "$name" "$dir/rendered.yaml"
+        applied=", applied"
+    fi
+    echo "helm-check: $name OK ($(grep -c '^kind:' "$dir/rendered.yaml") objects$applied)"
+}
+
+APISERVER_DIR=""
+APISERVER_PIDS=()
+
+kc() {
+    "$KUBEBUILDER_ASSETS/kubectl" --kubeconfig "$APISERVER_DIR/kubeconfig" "$@"
+}
+
+stop_apiserver() {
+    [ -n "$APISERVER_DIR" ] || return 0
+    # kube-apiserver takes most of a minute to stop on SIGTERM, and there
+    # is no state here worth a clean shutdown.
+    [ "${#APISERVER_PIDS[@]}" -eq 0 ] || kill -KILL "${APISERVER_PIDS[@]}" 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -rf "$APISERVER_DIR"
+    APISERVER_DIR=""
+}
+
+# A CRD of another project that the chart renders objects for. The API
+# server only has to know the kind; the object's own fields go unchecked.
+stub_crd() {
+    local group="$1" version="$2" kind="$3" plural="$4"
+    cat <<EOF
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: $plural.$group
+spec:
+  group: $group
+  names:
+    kind: $kind
+    plural: $plural
+  scope: Namespaced
+  versions:
+    - name: $version
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+EOF
+}
+
+start_apiserver() {
+    local dir port
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/pgmqtt-helm-check-api.XXXXXX")"
+    APISERVER_DIR="$dir"
+    trap stop_apiserver EXIT
+
+    "$KUBEBUILDER_ASSETS/etcd" \
+        --data-dir "$dir/etcd" \
+        --listen-client-urls "unix://$dir/etcd.sock" \
+        --advertise-client-urls "unix://$dir/etcd.sock" \
+        --listen-peer-urls "unix://$dir/etcd-peer.sock" \
+        --unsafe-no-fsync \
+        > "$dir/etcd.log" 2>&1 &
+    APISERVER_PIDS+=($!)
+
+    openssl genrsa -out "$dir/sa.key" 2048 2>/dev/null
+    echo 'helm-check,helm-check,helm-check,system:masters' > "$dir/tokens.csv"
+
+    # Nothing hands out a free port, so a taken one costs another try.
+    local try pid waited
+    for try in 1 2 3 4 5; do
+        port=$((20000 + RANDOM % 20000))
+        "$KUBEBUILDER_ASSETS/kube-apiserver" \
+            --etcd-servers "unix://$dir/etcd.sock" \
+            --cert-dir "$dir/certs" \
+            --bind-address 127.0.0.1 \
+            --secure-port "$port" \
+            --service-account-key-file "$dir/sa.key" \
+            --service-account-signing-key-file "$dir/sa.key" \
+            --service-account-issuer https://kubernetes.default.svc \
+            --token-auth-file "$dir/tokens.csv" \
+            --authorization-mode RBAC \
+            --service-cluster-ip-range 10.0.0.0/24 \
+            --disable-admission-plugins ServiceAccount \
+            > "$dir/apiserver.log" 2>&1 &
+        pid=$!
+        cat > "$dir/kubeconfig" <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+  - name: envtest
+    cluster:
+      server: https://127.0.0.1:$port
+      insecure-skip-tls-verify: true
+users:
+  - name: helm-check
+    user:
+      token: helm-check
+contexts:
+  - name: envtest
+    context:
+      cluster: envtest
+      user: helm-check
+current-context: envtest
+EOF
+        waited=0
+        while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 600 ]; do
+            if kc get --raw /readyz > /dev/null 2>&1 && kc get namespace default > /dev/null 2>&1; then
+                APISERVER_PIDS+=("$pid")
+                break 2
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        kill -KILL "$pid" 2>/dev/null || true
+        if [ "$try" -eq 5 ]; then
+            echo "helm-check: kube-apiserver did not become ready:" >&2
+            tail -n 20 "$dir/apiserver.log" >&2
+            return 1
+        fi
+    done
+
+    # A dry run stores nothing, so a custom resource in a render needs its
+    # CRD to be there already.
+    {
+        helm template pgmqtt "$CHART" --kube-version "$KUBE_VERSION" \
+            --set database.url='postgres://x/y' --show-only templates/crd-users.yaml
+        stub_crd monitoring.coreos.com v1 ServiceMonitor servicemonitors
+        stub_crd grafana.integreatly.org v1beta1 GrafanaDashboard grafanadashboards
+    } > "$dir/crds.yaml"
+    kc apply --server-side -f "$dir/crds.yaml" > /dev/null
+    kc wait --for condition=Established --timeout 30s -f "$dir/crds.yaml" > /dev/null
+    echo "helm-check: applying every render to a kube-apiserver ($(basename "$KUBEBUILDER_ASSETS"))"
+}
+
+# api_apply <name> <file>: what the API server says to the render's
+# objects. Only server-side apply refuses a repeated list key (two env
+# vars or container ports of one name); client-side apply warns and sends
+# the object on.
+api_apply() {
+    local name="$1" file="$2" ns out
+    for ns in $(grep -oE '^ +namespace: .+$' "$file" | awk '{print $2}' | tr -d '"' | sort -u); do
+        kc get namespace "$ns" > /dev/null 2>&1 || kc create namespace "$ns" > /dev/null
+    done
+    if ! out="$(kc apply --dry-run=server --server-side --force-conflicts -f "$file" 2>&1)"; then
+        echo "helm-check: the API server refused render '$name' (see $file):" >&2
+        grep -vE ' serverside-applied \(server dry run\)$' <<< "$out" >&2
+        return 1
+    fi
+    if grep -q '^Warning:' <<< "$out"; then
+        echo "helm-check: the API server warned about render '$name' (see $file):" >&2
+        grep '^Warning:' <<< "$out" >&2
+        return 1
+    fi
 }
 
 # has / lacks <name> <fixed string>: assert on the output of an earlier render.
@@ -115,11 +279,25 @@ refuses() {
     echo "helm-check: $name OK (refused)"
 }
 
+# What internal/db/dbtest takes for "set", so both read CI the same way.
+on() {
+    [ -n "$1" ] && [ "$1" != 0 ] && [ "$1" != false ]
+}
+
 renders() {
     command -v kustomize >/dev/null 2>&1 || {
         echo "helm-check: kustomize not found on PATH (needed for strict YAML parse)" >&2
         return 2
     }
+
+    if [ -n "${KUBEBUILDER_ASSETS:-}" ]; then
+        start_apiserver
+    elif on "${CI:-}" || on "${PGMQTT_TEST_REQUIRE_DB:-}"; then
+        echo "helm-check: KUBEBUILDER_ASSETS is not set, so the renders cannot be applied to an API server (scripts/envtest-assets.sh prints the path)" >&2
+        return 2
+    else
+        echo "helm-check: KUBEBUILDER_ASSETS is not set; not applying the renders to an API server (scripts/envtest-assets.sh prints the path)" >&2
+    fi
 
     render default \
         --set database.url='postgres://x/y'
@@ -237,6 +415,8 @@ renders() {
     has long-name "value: \"$x53-operator\""
     # So does the metrics Service name: 63 characters with its suffix.
     service_has long-name "$x53-y-metrics" 'name: metrics'
+    # And the helm test Pod's name, which is its hostname.
+    has long-name "name: $(printf 'x%.0s' {1..48})-test-roundtrip"
     refuses metrics-name-collision "would get the broker Service's name" \
         --set database.url='postgres://x/y' \
         --set fullnameOverride="$x53-y-metrics"

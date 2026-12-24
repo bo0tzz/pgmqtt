@@ -90,3 +90,11 @@ a fullname longer than 55 is cut to make room for the suffix.
 {{- end -}}
 {{- $name -}}
 {{- end -}}
+
+{{/*
+A Pod's name is its hostname, so it is kept to a DNS label: a fullname
+longer than 48 is cut to make room for the suffix.
+*/}}
+{{- define "pgmqtt.testPodName" -}}
+{{- printf "%s-test-roundtrip" (regexReplaceAll "[^a-z0-9]+$" (include "pgmqtt.fullname" . | trunc 48) "") -}}
+{{- end -}}

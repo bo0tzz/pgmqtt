@@ -31,6 +31,11 @@ setup-envtest's own cache directory) and prints where they are;
 the variable is already set. Without the binaries those tests skip,
 and fail under the same two variables as the database-backed tests.
 
+`scripts/helm-check.sh` starts the same kube-apiserver and etcd to apply
+the chart's renders to, and follows the same rule: with
+`KUBEBUILDER_ASSETS` unset it skips that step with a message, and fails
+under those two variables.
+
 `govulncheck` is not part of any tier. `--vulncheck` adds it as a first
 phase (about 5 s once installed); CI runs it as its own job.
 
@@ -50,7 +55,7 @@ here and in the tier 2 and tier 3 prefixes.
 | `envtest binaries` | <1s | not yet measured | `scripts/envtest-assets.sh`: finds kube-apiserver and etcd, or on the first run builds setup-envtest and downloads them |
 | `make test-race` | 14–17s | 2–3m   | `go test ./... -count=1 -race -timeout 10m`: the whole suite, including every database-backed test |
 | `helm lint`      | <1s   | <1s    | `scripts/helm-check.sh lint`                           |
-| `helm template`  | a few s | a few s | `scripts/helm-check.sh render`: renders the chart at its Kubernetes floor (1.30) under a couple of dozen value sets, strict-parses each with `kustomize build`, asserts on the content of several, and checks that the combinations the chart must refuse are refused with the right error |
+| `helm template`  | ~6s | not yet measured | `scripts/helm-check.sh render`: starts envtest's kube-apiserver and etcd, renders the chart at its Kubernetes floor (1.30) under a couple of dozen value sets, strict-parses each with `kustomize build`, applies each with `kubectl apply --dry-run=server --server-side`, asserts on the content of several, and checks that the combinations the chart must refuse are refused with the right error. Without the API server it takes under 2 s |
 
 **Bug classes caught here:**
 - Type errors / missing-import / compile fails.
@@ -67,6 +72,15 @@ here and in the tier 2 and tier 3 prefixes.
   keys that helm emits but Flux and kustomize reject, named ports that
   nothing declares, value combinations the binary would refuse at
   startup.
+- A rendered object that the API server refuses or warns about: a field
+  of the wrong type (an unquoted `007` or `true` where a string
+  belongs), fields that exclude each other (a PodDisruptionBudget with
+  both `minAvailable` and `maxUnavailable`), an invalid combination of
+  Service fields, a name that is too long, a deprecated API version,
+  and a list with a repeated key (two env vars or two container ports
+  of one name; only server-side apply refuses those). The chart's own
+  CRD is installed first. ServiceMonitor and GrafanaDashboard get stub
+  CRDs that accept any fields, so only their metadata is checked.
 
 **Bug classes NOT caught here:**
 - Protocol-level bugs that only a real MQTT client finds (no client
@@ -74,6 +88,10 @@ here and in the tier 2 and tier 3 prefixes.
 - Multi-replica fanout issues (no kind cluster).
 - A chart value rendered in scientific notation. No render is searched
   for it; see "Helm scientific-notation rendering" in `AGENTS.md`.
+- An invalid object from values that `helm-check.sh` does not render.
+  The API server sees only that script's value sets, at Kubernetes
+  1.38 (the version in `scripts/envtest-assets.sh`), not at the
+  chart's floor.
 
 Run after: every code change. It should always be green before you
 write a commit message.
