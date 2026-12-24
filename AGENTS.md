@@ -263,3 +263,23 @@ for a single broker) to `25/27 passing (+2 known-flaky)` (typical for
 the multi-broker run). Override the list with `--known-flaky ''` to
 make every test hard.
 
+### Paho conformance: `TimeoutError: timed out`
+
+Paho's client waits 0.3 s for a CONNACK and 0.5 s for the TCP connect.
+A test that fails with `TimeoutError: timed out` waited that long for one
+of the two: the client waits for no other packet on a deadline. It
+happened twice in 55 CI runs up to 2026-12-23 (`test_unsubscribe`,
+`test_request_response`), both times on the first connect after the
+test's `cleanup()`, and 12,000 such connects against a local broker
+never took longer than 74 ms.
+
+The cause in CI is not known. The tier 2 run keeps three logs for the
+next time, uploaded with the job's artifacts when it fails:
+
+- the broker log, with `PGMQTT_SLOW_STAGE_LOG_MS=100`: a `slow stage`
+  line names the CONNECT transaction or pool acquire that took long;
+- the Postgres log, with every statement over 100 ms, lock waits over
+  1 s and autovacuum runs;
+- `*-stalls.log`, one line whenever a 0.1 s sleep in the script took
+  over 250 ms. A line at the time of the failure means the runner
+  paused, and neither the broker nor Postgres was slow.

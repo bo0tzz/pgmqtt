@@ -507,3 +507,54 @@ func TestOwedWillThatIsSlowToPublishIsDroppedInTime(t *testing.T) {
 		t.Errorf("row keeps the dropped will: %+v", s)
 	}
 }
+
+// TestConnectWhileSessionRowIsBeingInserted: a CONNECT that finds no row
+// and then meets one that another transaction inserted meanwhile takes
+// that row over. It used to fail on the primary key and be dropped
+// without a CONNACK.
+func TestConnectWhileSessionRowIsBeingInserted(t *testing.T) {
+	t.Parallel()
+	mh := enginetest.NewMultiHarness(t, 1, nil)
+	ctx := context.Background()
+
+	tx, err := mh.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sessions (client_id, connected, protocol_version, clean_start)
+		VALUES ('race-1', false, 5, false)`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	committed := make(chan error, 1)
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var waiting int
+			if err := mh.Pool.QueryRow(ctx, `
+				SELECT count(*) FROM pg_stat_activity
+				 WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO sessions%'
+				   AND pid <> pg_backend_pid()`).Scan(&waiting); err != nil {
+				committed <- err
+				return
+			}
+			if waiting > 0 {
+				committed <- tx.Commit(ctx)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		committed <- fmt.Errorf("CONNECT never waited for the uncommitted row")
+	}()
+
+	c := mh.Pods[0].Connect(t, "race-1", func(p *packets.Packet) { p.Connect.Clean = false })
+	defer c.Close()
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+	if !c.SessionPresent {
+		t.Errorf("Session Present 0: the CONNECT did not take over the row inserted before it")
+	}
+}

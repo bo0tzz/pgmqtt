@@ -170,6 +170,10 @@ T2_PG_NAME="pgmqtt-validate-pg-$$"
 T2_BIN="/tmp/pgmqttd-validate-$$"
 T2_LOG="/tmp/pgmqttd-validate-$$.log"
 T2_PID="/tmp/pgmqttd-validate-$$.pid"
+# Named to match the CI artifact glob /tmp/pgmqttd-validate-*.log.
+T2_PG_LOG="/tmp/pgmqttd-validate-$$-postgres.log"
+T2_STALL_LOG="/tmp/pgmqttd-validate-$$-stalls.log"
+T2_STALL_PID="/tmp/pgmqttd-validate-$$-stalls.pid"
 T2_PG_PORT=""
 T2_BROKER_PORT=""
 
@@ -182,7 +186,10 @@ t2_paho_setup() {
         -p "127.0.0.1:$T2_PG_PORT:5432" \
         -e POSTGRES_USER=pgmqtt -e POSTGRES_PASSWORD=pgmqtt -e POSTGRES_DB=pgmqtt \
         postgres:18-alpine \
-        -c shared_preload_libraries=pg_stat_statements >/dev/null
+        -c shared_preload_libraries=pg_stat_statements \
+        -c log_min_duration_statement=100 \
+        -c log_lock_waits=on \
+        -c log_autovacuum_min_duration=0 >/dev/null
     # Wait for postgres ready.
     for _ in $(seq 1 30); do
         if docker exec "$T2_PG_NAME" pg_isready -U pgmqtt >/dev/null 2>&1; then break; fi
@@ -194,8 +201,11 @@ t2_paho_setup() {
     PGMQTT_WS_ADDR= \
     PGMQTT_METRICS_ADDR= \
     PGMQTT_ALLOW_ANONYMOUS=true \
+    PGMQTT_SLOW_STAGE_LOG_MS=100 \
         "$T2_BIN" >"$T2_LOG" 2>&1 &
     echo $! >"$T2_PID"
+    t2_watch_stalls >"$T2_STALL_LOG" 2>&1 &
+    echo $! >"$T2_STALL_PID"
     # Wait for the broker to start listening.
     for _ in $(seq 1 30); do
         if (echo > "/dev/tcp/127.0.0.1/$T2_BROKER_PORT") 2>/dev/null; then return 0; fi
@@ -205,7 +215,27 @@ t2_paho_setup() {
     return 1
 }
 
+# Paho's client gives the broker 0.3 s to answer a CONNECT. When a test
+# times out, this log says whether the whole machine paused at that
+# moment, which no broker or Postgres log can show.
+t2_watch_stalls() {
+    local prev now
+    prev=$(date +%s%N)
+    while sleep 0.1; do
+        now=$(date +%s%N)
+        if [ $(( (now - prev) / 1000000 )) -gt 250 ]; then
+            echo "$(date -u +%FT%T.%3NZ) a 0.1 s sleep took $(( (now - prev) / 1000000 )) ms"
+        fi
+        prev=$now
+    done
+}
+
 t2_paho_teardown() {
+    if [ -f "$T2_STALL_PID" ]; then
+        kill "$(cat "$T2_STALL_PID")" 2>/dev/null || true
+        rm -f "$T2_STALL_PID"
+    fi
+    docker logs "$T2_PG_NAME" >"$T2_PG_LOG" 2>&1 || true
     if [ -f "$T2_PID" ]; then
         kill "$(cat "$T2_PID")" 2>/dev/null || true
         rm -f "$T2_PID"
