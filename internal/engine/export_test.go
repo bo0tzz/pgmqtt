@@ -9,7 +9,7 @@ import (
 
 // EndOrphanedSessionsForTest runs one pass of the orphaned-session sweep.
 func (e *Engine) EndOrphanedSessionsForTest(ctx context.Context) error {
-	e.recordUnrecordedEnds(ctx)
+	e.recordFailedEnds(ctx)
 	return e.endOrphanedSessions(ctx)
 }
 

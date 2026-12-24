@@ -459,9 +459,7 @@ func (c *Conn) takeOwnershipAndRegister(ctx context.Context, pk *packets.Packet)
 	unlock := c.eng.lockConnect(c.clientID)
 	defer unlock()
 
-	// The row must say how the client's last connection here ended before
-	// this one judges it.
-	c.eng.recordUnrecordedEndOf(ctx, c.clientID)
+	c.eng.recordEndBeforeConnect(ctx, c.clientID)
 
 	start := time.Now()
 	prevBroker, prevToken, newSession, err = c.takeOwnership(ctx, pk)

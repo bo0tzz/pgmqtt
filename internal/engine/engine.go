@@ -104,9 +104,9 @@ type Engine struct {
 	connsMu     sync.RWMutex
 	conns       map[string]*Conn // client_id -> *Conn
 
-	// ends: see rememberEnd. Keyed by session token.
+	// ends: see rememberedEnd. Keyed by client id.
 	endsMu sync.Mutex
-	ends   map[uuid.UUID]rememberedEnd
+	ends   map[string]*rememberedEnd
 	openConns   atomic.Int64     // accepted-but-not-yet-closed sockets, regardless of CONNECT state
 
 	// Runtime-tunable knobs. Stored as atomics so test setters don't race
@@ -297,6 +297,11 @@ func (e *Engine) Serve(ctx context.Context) error {
 	<-ctx.Done()
 	e.shutdownGracefully()
 	e.wg.Wait()
+	// Once this process is gone a peer ends these from their rows, which
+	// do not say what a DISCONNECT changed.
+	flushCtx, cancel := context.WithTimeout(context.Background(), retryEndTimeout)
+	defer cancel()
+	e.recordFailedEnds(flushCtx)
 	return nil
 }
 
@@ -339,7 +344,7 @@ func (e *Engine) runOwnershipSweep(ctx context.Context) {
 			if err := e.sweepOrphanedSockets(ctx); err != nil {
 				e.logger.Warn("ownership sweep", "err", err)
 			}
-			e.recordUnrecordedEnds(ctx)
+			e.recordFailedEnds(ctx)
 			if err := e.endOrphanedSessions(ctx); err != nil {
 				e.logger.Warn("orphaned session sweep", "err", err)
 			}

@@ -219,10 +219,15 @@ func TestDisconnectExpiryAppliedLater(t *testing.T) {
 
 func willPublishedAfter(t *testing.T, disconnect func(*packets.Packet)) bool {
 	t.Helper()
+	return willPublishedAfterLeaving(t, func(c *enginetest.TestClient) { c.Disconnect(t, disconnect) })
+}
+
+func willPublishedAfterLeaving(t *testing.T, leave func(*enginetest.TestClient)) bool {
+	t.Helper()
 	mh := enginetest.NewMultiHarness(t, 1, nil)
 	pod := mh.Pods[0]
 	c := pod.Connect(t, "leaver", withRetainedWill("leaver/state"))
-	c.Disconnect(t, disconnect)
+	leave(c)
 	deadline := time.Now().Add(5 * time.Second)
 	for snapshotSession(t, mh, "leaver").exists {
 		if time.Now().After(deadline) {
@@ -269,5 +274,34 @@ func TestInvalidDisconnectKeepsWill(t *testing.T) {
 	})
 	if !got {
 		t.Error("will discarded by a DISCONNECT that is a Protocol Error")
+	}
+}
+
+// TestDisconnectReasonCodeWithoutProperties: a v5 DISCONNECT may leave
+// out its properties and still carry a Reason Code.
+func TestDisconnectReasonCodeWithoutProperties(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		want bool
+	}{
+		{"no body", []byte{0xE0, 0x00}, false},
+		{"0x00", []byte{0xE0, 0x01, 0x00}, false},
+		{"0x04", []byte{0xE0, 0x01, 0x04}, true},
+		{"0x80", []byte{0xE0, 0x01, 0x80}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := willPublishedAfterLeaving(t, func(c *enginetest.TestClient) {
+				if _, err := c.Conn.Write(tc.raw); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+				c.Kill()
+			})
+			if got != tc.want {
+				t.Errorf("will published = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

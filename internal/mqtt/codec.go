@@ -164,6 +164,12 @@ func decodeBody(pk *packets.Packet, body []byte) error {
 	case packets.Pingreq, packets.Pingresp:
 		return nil
 	case packets.Disconnect:
+		// DisconnectDecode takes a body of one byte for an empty one, but
+		// that byte is the Reason Code: only the properties may be left out.
+		if pk.ProtocolVersion == 5 && len(px) == 1 {
+			pk.ReasonCode = px[0]
+			return nil
+		}
 		return pk.DisconnectDecode(px)
 	case packets.Auth:
 		return pk.AuthDecode(px)

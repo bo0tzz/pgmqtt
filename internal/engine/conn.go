@@ -56,6 +56,8 @@ type Conn struct {
 	keepalive       time.Duration
 	cleanStart      bool
 	willTopic       string
+	willDiscarded   bool
+	expiryChanged   bool
 	willPayload     []byte
 	willQoS         byte
 	willRetain      bool
@@ -780,14 +782,13 @@ func (c *Conn) finish(cause error) {
 	ctx, cancel := context.WithTimeout(context.Background(), endSessionTimeout)
 	defer cancel()
 	end := c.sessionEnd()
+	c.eng.rememberEnd(end)
 	ended, err := c.eng.endSession(ctx, end)
+	c.eng.endAttempted(end, err)
 	switch {
 	case err != nil:
-		c.eng.rememberEnd(end, false)
 		c.eng.logger.Warn("end session; it will be tried again", "client", c.clientID, "err", err)
-	case ended:
-		c.eng.rememberEnd(end, true)
-	default:
+	case !ended:
 		c.eng.logger.Debug("session already taken over or ended", "client", c.clientID)
 	}
 }
@@ -811,11 +812,13 @@ func (c *Conn) handleGracefulDisconnect(_ context.Context, pk *packets.Packet) e
 			return errInvalidDisconnect
 		}
 		c.sessionExpiry = &v
+		c.expiryChanged = true
 	}
 	if !v5 || pk.ReasonCode == 0x00 {
+		c.willDiscarded = c.willTopic != ""
 		c.willTopic = ""
+		c.gracefulRequested.Store(true)
 	}
-	c.gracefulRequested.Store(true)
 	return errClientDisconnect
 }
 
