@@ -127,6 +127,18 @@ type Metrics struct {
 	// dropped so that the client can connect.
 	WillsDroppedAtConnectTotal prometheus.Counter
 
+	// WillPublishFailedTotal counts attempts to publish a will that
+	// failed. The will stays in its session row and is tried again,
+	// unless the attempt was the one a reconnecting client makes
+	// (WillsDroppedAtConnectTotal).
+	WillPublishFailedTotal prometheus.Counter
+
+	// WillsOverdue is how many wills became due more than 30 s ago
+	// (engine.WillOverdueAfter) and are still unpublished. Above zero for
+	// longer than a Postgres outage lasts, it means some will fails
+	// every time it is tried. Alert on it.
+	WillsOverdue prometheus.Gauge
+
 	// RetainedDispatchFailedTotal counts retained-message dispatch
 	// failures during SUBSCRIBE that arrived after SUBACK was already
 	// sent. Operator-visible since the client cannot otherwise
@@ -368,6 +380,15 @@ func New() *Metrics {
 			Name: "pgmqtt_wills_dropped_at_connect_total",
 			Help: "Wills that were due when their client reconnected, could not be published within the CONNECT, and were dropped.",
 		}),
+		WillPublishFailedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "pgmqtt_will_publish_failed_total",
+			Help: "Attempts to publish a will that failed. The will is kept and retried, except at its client's reconnect.",
+		}),
+		WillsOverdue: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "pgmqtt_wills_overdue",
+			Help: "Wills that became due more than 30 s ago and are still unpublished. " +
+				"Sustained above zero: a will fails every time it is tried; see the broker log.",
+		}),
 		RetainedDispatchFailedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "pgmqtt_retained_dispatch_failed_total",
 			Help: "Per-filter retained-message dispatch failures during SUBSCRIBE handling, post-SUBACK.",
@@ -504,6 +525,8 @@ func New() *Metrics {
 		m.NotifyQueueUsageRatio,
 		m.WillsNotifyFailedTotal,
 		m.WillsDroppedAtConnectTotal,
+		m.WillPublishFailedTotal,
+		m.WillsOverdue,
 		m.RetainedDispatchFailedTotal,
 		m.DeliveryStageSeconds,
 		m.WillFireLatenessSeconds,

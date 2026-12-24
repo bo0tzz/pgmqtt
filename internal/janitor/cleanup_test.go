@@ -232,3 +232,57 @@ func TestExpiredSessionPublishesItsWillBeforeGoing(t *testing.T) {
 		t.Errorf("expired session still present after its will went out")
 	}
 }
+
+// TestExpiredSessionLosesItsStateWhileItsWillIsOwed: a session that has
+// expired is over even if its will cannot be published yet. Only the row
+// and the will wait; the subscriptions must not go on collecting messages.
+func TestExpiredSessionLosesItsStateWhileItsWillIsOwed(t *testing.T) {
+	t.Parallel()
+	h := enginetest.NewHarness(t)
+	ctx := context.Background()
+
+	// will_retry_at holds the will back, as after a failed publish.
+	for _, q := range []string{
+		`INSERT INTO sessions(client_id, connected, protocol_version, clean_start, expiry_interval,
+		     will_topic, will_payload, will_qos, will_retain, will_fire_at, will_retry_at, session_expires_at)
+		 VALUES ('owed', false, 5, false, 5, 'owed/state', 'offline', 1, true,
+		         now() - interval '1 minute', now() + interval '1 minute', now() - interval '1 second'),
+		        ('not-expired', false, 5, false, 3600, 'owed/state', 'offline', 1, true,
+		         now() - interval '1 minute', now() + interval '1 minute', now() + interval '1 hour')`,
+		`INSERT INTO subscriptions(client_id, topic_filter, qos)
+		 VALUES ('owed', 'news/#', 1), ('not-expired', 'news/#', 1)`,
+		`INSERT INTO inbound_qos2(client_id, packet_id, received_at)
+		 VALUES ('owed', 1, now()), ('not-expired', 1, now())`,
+	} {
+		if _, err := h.Pool.Exec(ctx, q); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	pub := h.Connect(t, "pub")
+	defer pub.Close()
+	pub.Publish(t, "news/1", []byte("before"), 1, false)
+	if n := count(t, h, `SELECT count(*) FROM deliveries WHERE client_id='owed'`); n != 1 {
+		t.Fatalf("seeded subscription queued %d deliveries, want 1", n)
+	}
+
+	if err := janitor.New(h.Pool, h.Engine, warnLogger()).Tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	pub.Publish(t, "news/2", []byte("after"), 1, false)
+
+	for _, table := range []string{"subscriptions", "deliveries", "inbound_qos2"} {
+		if n := count(t, h, `SELECT count(*) FROM `+table+` WHERE client_id='owed'`); n != 0 {
+			t.Errorf("expired session still has %d rows in %s", n, table)
+		}
+	}
+	if n := count(t, h, `SELECT count(*) FROM sessions WHERE client_id='owed' AND will_topic IS NOT NULL`); n != 1 {
+		t.Errorf("the owed will did not stay with its row")
+	}
+	if n := count(t, h, `SELECT count(*) FROM deliveries WHERE client_id='not-expired'`); n != 2 {
+		t.Errorf("a session that has not expired has %d deliveries, want 2", n)
+	}
+	if n := count(t, h, `SELECT count(*) FROM subscriptions s JOIN inbound_qos2 q USING (client_id)
+	                      WHERE client_id='not-expired'`); n != 1 {
+		t.Errorf("a session that has not expired lost its state")
+	}
+}

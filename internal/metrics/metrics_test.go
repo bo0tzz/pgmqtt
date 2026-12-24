@@ -45,6 +45,8 @@ func TestHandlerRendersExpectedSeries(t *testing.T) {
 		"pgmqtt_dead_brokers_handled_total",
 		"pgmqtt_sessions_expired_total",
 		"pgmqtt_wills_fired_total",
+		"pgmqtt_will_publish_failed_total",
+		"pgmqtt_wills_overdue",
 		"pgmqtt_quota_exceeded_total",
 		"pgmqtt_rate_limited_total",
 		"pgmqtt_publish_seconds_bucket",

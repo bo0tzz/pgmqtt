@@ -1,0 +1,13 @@
+-- When a will that is due could not be published, the time of the next
+-- attempt.
+--
+-- A will whose publish fails stays in its session row until it is
+-- published. will_fire_at keeps saying when it became due; this column
+-- spaces the retries out, so that a will that fails every time is not
+-- tried by every broker every second. NULL means "not held back".
+--
+-- Rolling upgrade: nullable with no default, so adding it is a
+-- catalog-only change, and a broker from before this migration neither
+-- reads nor writes it. Such a broker retries a due will on every tick, as
+-- it always did.
+ALTER TABLE sessions ADD COLUMN will_retry_at TIMESTAMPTZ;
