@@ -281,5 +281,7 @@ next time, uploaded with the job's artifacts when it fails:
 - the Postgres log, with every statement over 100 ms, lock waits over
   1 s and autovacuum runs;
 - `*-stalls.log`, one line whenever a 0.1 s sleep in the script took
-  over 250 ms. A line at the time of the failure means the runner
-  paused, and neither the broker nor Postgres was slow.
+  over 250 ms. A line at the time of the failure says a process that
+  had nothing to wait for was held up too, which points at the runner.
+  Read it with the other two: it does not rule out a slow broker or
+  Postgres at the same moment.

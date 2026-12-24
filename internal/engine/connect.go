@@ -241,9 +241,7 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 	}
 
 	// Take ownership in a single transaction.
-	ownStart := time.Now()
-	prevBroker, prevToken, newSession, err := c.takeOwnership(ctx, pk)
-	c.eng.logSlowStage("connect", "take_ownership", time.Since(ownStart), "client", c.clientID)
+	prevBroker, prevToken, newSession, err := c.takeOwnershipAndRegister(ctx, pk)
 	if err != nil {
 		return c.dropConnectOnInfraError("take ownership", err)
 	}
@@ -260,15 +258,6 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 		if err := c.eng.takeover.NotifyTakeover(ctx, prevBroker, c.clientID, prevToken); err != nil {
 			c.eng.logger.Warn("takeover notify", "prev", prevBroker, "err", err)
 		}
-	}
-
-	// Register this Conn locally; if the prior owner was *us*, close it.
-	// Mark the prior conn as taken-over so its finish suppresses
-	// will firing — same-pod takeover is also a session migration, not
-	// the client dying (MQTT-3.1.2.5).
-	if prev := c.eng.registerConn(c.clientID, c); prev != nil {
-		prev.takenOver.Store(true)
-		prev.shutdown()
 	}
 
 	// Clean-start drops any persisted state from a prior session, and
@@ -461,6 +450,33 @@ func authReasonLabel(reason byte) string {
 	default:
 		return "other"
 	}
+}
+
+// takeOwnershipAndRegister takes the sessions row and then registers this
+// Conn locally, in the same order as any other CONNECT for the client on
+// this broker (see lockConnect).
+func (c *Conn) takeOwnershipAndRegister(ctx context.Context, pk *packets.Packet) (prevBroker uuid.UUID, prevToken uuid.UUID, newSession bool, err error) {
+	unlock := c.eng.lockConnect(c.clientID)
+	defer unlock()
+
+	start := time.Now()
+	prevBroker, prevToken, newSession, err = c.takeOwnership(ctx, pk)
+	c.eng.logSlowStage("connect", "take_ownership", time.Since(start), "client", c.clientID)
+	if err != nil {
+		return uuid.Nil, uuid.Nil, false, err
+	}
+	if hook := c.eng.afterOwnership; hook != nil {
+		hook(c.clientID)
+	}
+	// If the prior owner was this broker, close its Conn. Marked as
+	// taken over so that its finish suppresses the will: a same-pod
+	// takeover is also a session migration, not the client dying
+	// (MQTT-3.1.2.5).
+	if prev := c.eng.registerConn(c.clientID, c); prev != nil {
+		prev.takenOver.Store(true)
+		prev.shutdown()
+	}
+	return prevBroker, prevToken, newSession, nil
 }
 
 // takeOwnership performs the CONNECT take-over upsert. Returns the previous

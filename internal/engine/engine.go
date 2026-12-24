@@ -87,6 +87,13 @@ type Engine struct {
 	// widen the window between a sender picking a row and claiming it.
 	beforeClaim func(clientID string)
 
+	// afterOwnership, when set, runs in a CONNECT between its ownership
+	// transaction and its registration, with the client id. Tests only.
+	afterOwnership func(clientID string)
+
+	connectLocksMu sync.Mutex
+	connectLocks   map[string]*connectLock
+
 	// iplimit meters CONNECT rate + auth-failures per source IP to
 	// mitigate bcrypt-CPU DoS. Always non-nil; the limiter internally
 	// short-circuits when both knobs are 0. Lifecycle is bound to the
@@ -589,6 +596,41 @@ func (e *Engine) shutdownGracefully() {
 
 // Shutdown is exposed for callers that want to trigger drain explicitly.
 func (e *Engine) Shutdown() { e.shutdownGracefully() }
+
+type connectLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockConnect serializes, on this broker, the part of CONNECT that takes
+// the sessions row and registers the connection. Without it a CONNECT
+// could commit, be overtaken by a later one for the same client that
+// commits and registers, and then register itself on top: the stale
+// connection would stay and the live one be closed.
+func (e *Engine) lockConnect(clientID string) (unlock func()) {
+	e.connectLocksMu.Lock()
+	if e.connectLocks == nil {
+		e.connectLocks = make(map[string]*connectLock)
+	}
+	l := e.connectLocks[clientID]
+	if l == nil {
+		l = &connectLock{}
+		e.connectLocks[clientID] = l
+	}
+	l.refs++
+	e.connectLocksMu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		e.connectLocksMu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(e.connectLocks, clientID)
+		}
+		e.connectLocksMu.Unlock()
+	}
+}
 
 func (e *Engine) registerConn(clientID string, c *Conn) (prev *Conn) {
 	e.connsMu.Lock()

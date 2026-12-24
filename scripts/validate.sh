@@ -263,8 +263,8 @@ run_tier2() {
     phase "paho v3+v5"       t2_paho_run
     phase "paho teardown"    t2_paho_teardown
     trap - EXIT
-    # Kept until here so a failed run leaves the broker log behind.
-    rm -f "$T2_LOG"
+    # Kept until here so a failed run leaves its logs behind.
+    rm -f "$T2_LOG" "$T2_PG_LOG" "$T2_STALL_LOG"
 }
 
 # ---------- tier3 phases ----------

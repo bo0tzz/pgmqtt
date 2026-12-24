@@ -3,12 +3,17 @@ package engine_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mochi-mqtt/server/v2/packets"
 
+	"github.com/bo0tzz/pgmqtt/internal/engine"
 	"github.com/bo0tzz/pgmqtt/internal/engine/enginetest"
+	mqttwire "github.com/bo0tzz/pgmqtt/internal/mqtt"
 )
 
 // These tests have no janitor: the harness does not run one. Whatever is
@@ -521,13 +526,15 @@ func TestConnectWhileSessionRowIsBeingInserted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO sessions (client_id, connected, protocol_version, clean_start)
 		VALUES ('race-1', false, 5, false)`); err != nil {
+		_ = tx.Rollback(ctx)
 		t.Fatalf("insert: %v", err)
 	}
 
+	// The goroutine ends the transaction on every path: the CONNECT
+	// below cannot return while the row is uncommitted.
 	committed := make(chan error, 1)
 	go func() {
 		deadline := time.Now().Add(5 * time.Second)
@@ -535,8 +542,10 @@ func TestConnectWhileSessionRowIsBeingInserted(t *testing.T) {
 			var waiting int
 			if err := mh.Pool.QueryRow(ctx, `
 				SELECT count(*) FROM pg_stat_activity
-				 WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO sessions%'
+				 WHERE datname = current_database()
+				   AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO sessions%'
 				   AND pid <> pg_backend_pid()`).Scan(&waiting); err != nil {
+				_ = tx.Rollback(ctx)
 				committed <- err
 				return
 			}
@@ -546,6 +555,7 @@ func TestConnectWhileSessionRowIsBeingInserted(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		_ = tx.Rollback(ctx)
 		committed <- fmt.Errorf("CONNECT never waited for the uncommitted row")
 	}()
 
@@ -557,4 +567,66 @@ func TestConnectWhileSessionRowIsBeingInserted(t *testing.T) {
 	if !c.SessionPresent {
 		t.Errorf("Session Present 0: the CONNECT did not take over the row inserted before it")
 	}
+}
+
+// TestLaterConnectWinsOverOneStillRegistering: a CONNECT that has taken
+// the row but not registered yet must not, once it registers, close the
+// connection of a later CONNECT that took the row over meanwhile.
+func TestLaterConnectWinsOverOneStillRegistering(t *testing.T) {
+	t.Parallel()
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	pauseFirst := func(e *engine.Engine) func() {
+		e.SetAfterOwnershipForTest(func(string) {
+			if calls.Add(1) == 1 {
+				close(paused)
+				<-release
+			}
+		})
+		return nil
+	}
+	mh := enginetest.NewMultiHarness(t, 1, pauseFirst)
+
+	// The older CONNECT is sent raw: it may be closed before its CONNACK.
+	older, err := net.DialTimeout("tcp", mh.Pods[0].TCPAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer older.Close()
+	if err := mqttwire.Write(older, &packets.Packet{
+		FixedHeader:     packets.FixedHeader{Type: packets.Connect},
+		ProtocolVersion: mqttwire.ProtocolMQTT5,
+		Connect: packets.ConnectParams{
+			ProtocolName:     []byte("MQTT"),
+			Clean:            true,
+			Keepalive:        60,
+			ClientIdentifier: "order-1",
+			Username:         []byte("test"),
+			UsernameFlag:     true,
+			Password:         []byte("test"),
+			PasswordFlag:     true,
+		},
+	}); err != nil {
+		t.Fatalf("write connect: %v", err)
+	}
+	<-paused
+
+	var newer *enginetest.TestClient
+	newerDone := make(chan struct{})
+	go func() { defer close(newerDone); newer = mh.Pods[0].Connect(t, "order-1") }()
+	// Long enough for the newer CONNECT to finish if nothing holds it back.
+	time.Sleep(300 * time.Millisecond)
+	close(release)
+	<-newerDone
+	if newer == nil {
+		t.Fatal("the newer CONNECT failed")
+	}
+	defer newer.Close()
+
+	_ = older.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.Copy(io.Discard, older); err != nil {
+		t.Errorf("the older connection was not closed: %v", err)
+	}
+	newer.Subscribe(t, "order/1", 0)
 }

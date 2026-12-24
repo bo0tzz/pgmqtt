@@ -29,6 +29,11 @@ var ErrNotOwner = errNotOwner
 // runs just before it claims a QoS>0 delivery. Call it before Serve.
 func (e *Engine) SetBeforeClaimForTest(hook func(clientID string)) { e.beforeClaim = hook }
 
+// SetAfterOwnershipForTest installs a hook that every CONNECT on this
+// engine runs after its ownership transaction and before it registers.
+// Call it before Serve.
+func (e *Engine) SetAfterOwnershipForTest(hook func(clientID string)) { e.afterOwnership = hook }
+
 // ClaimInflightForTest claims one queued delivery as the sender would.
 func (c *Conn) ClaimInflightForTest(ctx context.Context, deliveryID int64) (bool, error) {
 	return c.claimInflight(ctx, deliveryID, &packets.Packet{})
