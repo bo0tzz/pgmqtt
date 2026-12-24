@@ -52,3 +52,5 @@ func (c *Conn) DrainBatchForTest(ctx context.Context) (int, error) { return c.dr
 func (c *Conn) IsClosedForTest() (closed, takenOver bool) {
 	return c.closing.Load(), c.takenOver.Load()
 }
+
+func (e *Engine) SetGrillBeforeEndForTest(hook func(clientID string)) { e.grillBeforeEnd = hook }

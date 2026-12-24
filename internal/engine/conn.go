@@ -99,6 +99,7 @@ type Conn struct {
 	// end anyway. The token is what keeps the will from being published
 	// for a client that moved rather than went away.
 	takenOver         atomic.Bool
+	willDiscarded     atomic.Bool
 	closed            chan struct{}
 	once              sync.Once
 
@@ -779,6 +780,9 @@ func (c *Conn) finish(cause error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), endSessionTimeout)
 	defer cancel()
+	if hook := c.eng.grillBeforeEnd; hook != nil {
+		hook(c.clientID)
+	}
 	ended, err := c.eng.endSession(ctx, c.sessionEnd())
 	switch {
 	case err != nil:
@@ -805,6 +809,7 @@ func (c *Conn) handleGracefulDisconnect(_ context.Context, pk *packets.Packet) e
 		suppressWill = false
 	}
 	if suppressWill {
+		c.willDiscarded.Store(true)
 		c.willTopic = ""
 	}
 	// v5 [MQTT-3.14.2.2.2]: a DISCONNECT may override SessionExpiryInterval.

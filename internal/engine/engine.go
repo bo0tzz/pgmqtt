@@ -90,6 +90,7 @@ type Engine struct {
 	// afterOwnership, when set, runs in a CONNECT between its ownership
 	// transaction and its registration, with the client id. Tests only.
 	afterOwnership func(clientID string)
+	grillBeforeEnd func(clientID string)
 
 	connectLocksMu sync.Mutex
 	connectLocks   map[string]*connectLock

@@ -512,14 +512,18 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 	// fireDueWill, repairSessions) on the clock that wrote the times, so
 	// CONNECT and the janitor agree whichever reaches the row first.
 	var connected, expired, willDue, hasWill bool
+	var endsWithConn, willImmediate bool
 	for {
 		err = tx.QueryRow(ctx, `
 			SELECT broker_id, session_token, connected,
 			       COALESCE(session_expires_at <= now(), false) OR COALESCE(expiry_interval = 0, false),
 			       COALESCE(will_fire_at <= now(), true),
-			       will_topic IS NOT NULL
+			       will_topic IS NOT NULL,
+			       COALESCE(expiry_interval = 0, false),
+			       COALESCE(will_delay, 0) = 0
 			  FROM sessions WHERE client_id=$1 FOR UPDATE`, c.clientID).
-			Scan(&existingBroker, &existingToken, &connected, &expired, &willDue, &hasWill)
+			Scan(&existingBroker, &existingToken, &connected, &expired, &willDue, &hasWill,
+				&endsWithConn, &willImmediate)
 		if err == nil {
 			existed = true
 			break
@@ -559,13 +563,24 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 		prevToken = *existingToken
 	}
 
-	// A connected row is not judged: AttestOwnedSessions restores
-	// ownership after a wrong reap and leaves the timers, so they can be
-	// stale while the client is live.
+	// A connected row's timers are not read: AttestOwnedSessions restores
+	// ownership after a wrong reap and leaves them, so they can be stale
+	// while the client is live. What its connection asked for at CONNECT
+	// is read: that connection ends here, whoever holds it.
 	away := existed && !connected
-	ended := away && expired
+	superseded := existed && connected
+	ended := away && expired || superseded && endsWithConn
+	willOwed := away && (willDue || expired) ||
+		superseded && (endsWithConn || willImmediate && (c.cleanStart || grillTakeoverWill()))
+	// The row of a connection on this broker that has read its DISCONNECT
+	// holds the will until that connection's end is recorded, which waits
+	// for the lock held here.
+	if prev, ok := c.eng.ConnFor(c.clientID); ok && superseded && existingToken != nil &&
+		prev.sessionToken == *existingToken && prev.willDiscarded.Load() {
+		willOwed = false
+	}
 	var owedWill *rowWill
-	if away && hasWill && (willDue || expired) {
+	if hasWill && willOwed {
 		// [MQTT-3.1.2-8]. Published before the row is rewritten and
 		// before CONNACK, so that it precedes whatever the new
 		// connection publishes: a retained "offline" must not land on
