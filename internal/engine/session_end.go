@@ -94,10 +94,15 @@ func (e *Engine) endSession(ctx context.Context, s sessionEnd) (bool, error) {
 // could not be published. It publishes nothing, so it is short.
 const holdWillTimeout = 5 * time.Second
 
-// willPublishError is endSessionTx failing at or after the publish of the
-// will, with the session's lock held: the will is not out, and the
-// session can still be ended without it.
-type willPublishError struct{ err error }
+// willPublishError is a transaction failing at or after the publish of a
+// will, with the session's lock held: the will is not out, and the row
+// can still be written without it.
+type willPublishError struct {
+	err error
+	// token is the session whose will it was, where the caller did not
+	// know it.
+	token uuid.UUID
+}
 
 func (w *willPublishError) Error() string { return "publish will: " + w.err.Error() }
 func (w *willPublishError) Unwrap() error { return w.err }
@@ -145,7 +150,7 @@ func (e *Engine) endSessionTx(ctx context.Context, s sessionEnd, holdWill bool) 
 	if s.Will != nil && delay == 0 && !holdWill {
 		defer func() {
 			if err != nil {
-				err = &willPublishError{err}
+				err = &willPublishError{err: err}
 			}
 		}()
 		willRes, err = e.publishTx(ctx, tx, publishCore{
@@ -431,14 +436,19 @@ func (e *Engine) FireDueWills(ctx context.Context) (int, error) {
 	fired := 0
 	for _, clientID := range due {
 		ok, err := e.fireDueWill(ctx, clientID)
-		if err != nil {
+		var failed *willPublishError
+		if errors.As(err, &failed) {
 			e.countWillPublishFailed()
-			retryIn, deferErr := e.deferWillRetry(ctx, clientID)
+			retryIn, deferErr := e.deferWillRetry(ctx, clientID, failed.token)
 			if deferErr != nil {
 				e.logger.Warn("hold back retry of will", "client", clientID, "err", deferErr)
 			}
 			e.logger.Warn("will could not be published; it is kept for retry",
-				"client", clientID, "retry_in", retryIn.Round(time.Second), "err", err)
+				"client", clientID, "retry_in", retryIn.Round(time.Second), "err", failed.err)
+			continue
+		}
+		if err != nil {
+			e.logger.Warn("fire due will", "client", clientID, "err", err)
 			continue
 		}
 		if ok {
@@ -459,19 +469,19 @@ const (
 	willRetryMax = time.Minute
 )
 
-// deferWillRetry holds clientID's due will back after a failed attempt,
-// for as long as the will is overdue, within [willRetryMin, willRetryMax].
+// deferWillRetry holds back the due will of clientID's session token
+// after a failed attempt, for as long as the will is overdue, within [willRetryMin, willRetryMax].
 // So the wait doubles from one failure to the next without the row having
 // to count them. It is stored in the row, so the brokers share it: one of
 // them retries, not each. Returns the wait, 0 if the will is no longer due.
-func (e *Engine) deferWillRetry(ctx context.Context, clientID string) (time.Duration, error) {
+func (e *Engine) deferWillRetry(ctx context.Context, clientID string, token uuid.UUID) (time.Duration, error) {
 	var seconds float64
 	err := e.pool.QueryRow(ctx, `
 		UPDATE sessions SET will_retry_at = now() + LEAST(GREATEST(now() - will_fire_at,
 		           $2::float8 * interval '1 second'), $3::float8 * interval '1 second')
-		 WHERE client_id=$1 AND `+dueWill+`
+		 WHERE client_id=$1 AND session_token=$4 AND `+dueWill+`
 		RETURNING extract(epoch FROM will_retry_at - now())::float8
-	`, clientID, willRetryMin.Seconds(), willRetryMax.Seconds()).Scan(&seconds)
+	`, clientID, willRetryMin.Seconds(), willRetryMax.Seconds(), token).Scan(&seconds)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}
@@ -498,7 +508,7 @@ func (e *Engine) OverdueWills(ctx context.Context) (int64, error) {
 	return n, err
 }
 
-func (e *Engine) fireDueWill(ctx context.Context, clientID string) (bool, error) {
+func (e *Engine) fireDueWill(ctx context.Context, clientID string) (fired bool, err error) {
 	tx, err := e.beginTxTimed(ctx, pgx.TxOptions{})
 	if err != nil {
 		return false, err
@@ -506,18 +516,23 @@ func (e *Engine) fireDueWill(ctx context.Context, clientID string) (bool, error)
 	defer tx.Rollback(ctx)
 
 	// SKIP LOCKED: another janitor has this one.
-	var one int
+	var token uuid.UUID
 	err = tx.QueryRow(ctx, `
-		SELECT 1 FROM sessions
+		SELECT session_token FROM sessions
 		 WHERE client_id=$1 AND `+dueWill+`
 		   FOR UPDATE SKIP LOCKED
-	`, clientID).Scan(&one)
+	`, clientID).Scan(&token)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+	defer func() {
+		if err != nil {
+			err = &willPublishError{err: err, token: token}
+		}
+	}()
 
 	will, err := e.publishRowWill(ctx, tx, clientID)
 	if err != nil {

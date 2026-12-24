@@ -573,6 +573,20 @@ func (j *Janitor) expireSessions(ctx context.Context) error {
 	`); err != nil {
 		return err
 	}
+	// The session is over all the same [MQTT-4.1.0-2]: what it owns goes
+	// now, or it would keep collecting messages for as long as its will
+	// cannot be published.
+	for _, table := range []string{"subscriptions", "deliveries", "inbound_qos2"} {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM `+table+` WHERE client_id IN (
+				SELECT client_id FROM sessions
+				 WHERE connected = false
+				   AND session_expires_at <= now()
+				   AND will_topic IS NOT NULL)
+		`); err != nil {
+			return err
+		}
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT client_id FROM sessions
 		 WHERE connected = false

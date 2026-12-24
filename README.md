@@ -32,13 +32,17 @@ of it: a broker that cannot take its own lock back within 20 s exits,
 so a Postgres outage longer than that restarts every broker Pod.
 Neither figure is configurable.
 
-A will is never dropped because publishing it failed. If Postgres
-refuses it when its session ends, the session still ends on time
-(ownership released, expiry applied, and a session that was to end with
-its connection loses its subscriptions and queued messages), and the
-will stays in the session row. The brokers retry it within a second of the
-first failure and then at intervals that double, up to a minute, until
-it is published or its client reconnects, which replaces it. Each
+A will that cannot be published is kept, for as long as it takes,
+unless its client reconnects first. If Postgres refuses the will when
+its session ends, the session still ends on time (ownership released,
+expiry applied, and a session that ends with its connection or has
+expired loses its subscriptions and queued messages), and the will
+stays in the session row. The brokers retry it within a second of the
+first failure and then at intervals that double, up to a minute, with
+no limit on its age. A reconnect of the same client id is the one
+exception: the CONNECT tries the old will once more, and if that fails
+too the will is dropped, because the new connection's will takes its
+place (`pgmqtt_wills_dropped_at_connect_total`). Each
 failed attempt is logged and counted in
 `pgmqtt_will_publish_failed_total`. `pgmqtt_wills_overdue` is the number
 of wills that became due more than 30 s ago and are still unpublished;
