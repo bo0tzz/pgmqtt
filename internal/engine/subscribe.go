@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -12,7 +14,7 @@ import (
 	mqttwire "github.com/bo0tzz/pgmqtt/internal/mqtt"
 )
 
-// SUBACK reason codes.
+// SUBACK reason codes. 3.1.1 allows only the first four [MQTT-3.9.3-2].
 const (
 	subackQoS0               byte = 0x00
 	subackQoS1               byte = 0x01
@@ -22,17 +24,37 @@ const (
 	subackSharedSubNotSupp   byte = 0x9E
 )
 
+const sharedFilterPrefix = "$share/"
+
+// errMalformedFilter closes a 3.1.1 connection. It is the client's error,
+// so the read loop does not warn about it.
+var errMalformedFilter = errors.New("subscribe: malformed topic filter")
+
 func (c *Conn) handleSubscribe(ctx context.Context, pk *packets.Packet) error {
 	// [MQTT-3.8.3-2]: SUBSCRIBE MUST contain at least one Topic Filter.
 	// A zero-filter SUBSCRIBE previously produced an empty SUBACK, which
 	// some clients treat as "all filters accepted" and silently never
 	// receive any messages.
 	if len(pk.Filters) == 0 {
-		_ = c.write(&packets.Packet{
-			FixedHeader: packets.FixedHeader{Type: packets.Disconnect},
-			ReasonCode:  0x82, // Protocol Error
-		})
+		// 3.1.1 has no server-sent DISCONNECT.
+		if c.protocol == mqttwire.ProtocolMQTT5 {
+			_ = c.write(&packets.Packet{
+				FixedHeader: packets.FixedHeader{Type: packets.Disconnect},
+				ReasonCode:  0x82, // Protocol Error
+			})
+		}
 		return errors.New("SUBSCRIBE with zero filters")
+	}
+
+	// [MQTT-4.7.1-2], [MQTT-4.7.1-3] with [MQTT-4.8.0-1]: 3.1.1 has no
+	// SUBACK code for a malformed filter, so the connection is closed,
+	// before anything from the packet is stored.
+	if c.protocol != mqttwire.ProtocolMQTT5 {
+		for _, f := range pk.Filters {
+			if err := mqttwire.ValidateTopicFilter(f.Filter); err != nil {
+				return fmt.Errorf("%w: %q", errMalformedFilter, f.Filter)
+			}
+		}
 	}
 
 	tx, err := c.eng.beginTxTimed(ctx, pgx.TxOptions{})
@@ -75,14 +97,15 @@ func (c *Conn) handleSubscribe(ctx context.Context, pk *packets.Packet) error {
 
 	for _, f := range pk.Filters {
 		filter := f.Filter
-		// $share/{group}/{filter} — we advertise SharedSubAvailable=0 in
-		// CONNACK, so per [MQTT-3.8.4-7] / [MQTT-3.9.3] we MUST reject the
-		// per-filter SUBSCRIBE with reason 0x9E (Shared Subscriptions not
-		// supported). Previously we silently stripped the prefix and
-		// subscribed to the underlying filter, which gave clients
-		// duplicate-delivery rather than the documented shared semantics.
-		if _, _, ok := mqttwire.SharedSubscription(filter); ok {
-			codes = append(codes, subackSharedSubNotSupp)
+		// Shared subscriptions are not implemented (CONNACK says so on
+		// 5.0), and every filter under $share/ is reserved for them, also
+		// one that is not a complete $share/{group}/{filter}.
+		if strings.HasPrefix(filter, sharedFilterPrefix) {
+			if c.protocol == mqttwire.ProtocolMQTT5 {
+				codes = append(codes, subackSharedSubNotSupp)
+			} else {
+				codes = append(codes, subackUnspec)
+			}
 			continue
 		}
 		if err := mqttwire.ValidateTopicFilter(filter); err != nil {
