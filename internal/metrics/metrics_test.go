@@ -1,12 +1,18 @@
 package metrics
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -151,5 +157,193 @@ func TestServeBindsAndShutsDown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Serve did not exit after ctx cancel")
+	}
+}
+
+type okPinger struct{}
+
+func (okPinger) Ping(context.Context) error { return nil }
+
+// smallSendBufListener shrinks each accepted connection's send buffer so
+// that a client that stops reading blocks the server's write after a few
+// kB, as a remote one would, instead of after the megabytes loopback
+// buffers by default.
+type smallSendBufListener struct{ net.Listener }
+
+func (l smallSendBufListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		_ = c.(*net.TCPConn).SetWriteBuffer(4096)
+	}
+	return c, err
+}
+
+func TestServeClosesConnectionsThatMakeNoProgress(t *testing.T) {
+	const n = 100
+	lim := serverLimits{read: time.Second, write: 2 * time.Second, idle: time.Second}
+	const slack = 5 * time.Second
+
+	m := New()
+	// Over 1 MB of /metrics body, so that an unread response cannot sit
+	// whole in the client's receive buffer.
+	filler := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "filler_total"}, []string{"pad"})
+	m.Reg.MustRegister(filler)
+	for i := 0; i < 5000; i++ {
+		filler.WithLabelValues(fmt.Sprintf("%0200d", i)).Inc()
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, smallSendBufListener{ln}, m.mux(okPinger{}), lim) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	send := func(request string) net.Conn {
+		t.Helper()
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		if _, err := io.WriteString(c, request); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		return c
+	}
+
+	var idle, bodyless, stalled []net.Conn
+	for i := 0; i < n; i++ {
+		c := send("GET /healthz/live HTTP/1.1\r\nHost: x\r\n\r\n")
+		_ = c.SetReadDeadline(time.Now().Add(slack))
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		idle = append(idle, c)
+	}
+	// net/http waits for a declared body before it answers, even when the
+	// handler never reads it.
+	for i := 0; i < n; i++ {
+		bodyless = append(bodyless, send("GET /healthz/live HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"))
+	}
+	stallStart := time.Now()
+	for i := 0; i < n; i++ {
+		stalled = append(stalled, send("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n"))
+	}
+
+	client := &http.Client{Timeout: slack, Transport: &http.Transport{DisableKeepAlives: true}}
+	status := func(path string) int {
+		t.Helper()
+		resp, err := client.Get("http://" + addr + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+
+	for _, path := range []string{"/healthz/live", "/healthz/ready"} {
+		if got := status(path); got != http.StatusOK {
+			t.Errorf("%s while connections are held: status %d, want 200", path, got)
+		}
+	}
+	if time.Since(stallStart) < lim.write/2 {
+		if got := status("/metrics"); got != http.StatusServiceUnavailable {
+			t.Errorf("/metrics with %d scrapes stalled: status %d, want 503", n, got)
+		}
+		for _, path := range []string{"/healthz/live", "/healthz/ready"} {
+			if got := status(path); got != http.StatusOK {
+				t.Errorf("%s while scrapes are stalled: status %d, want 200", path, got)
+			}
+		}
+	} else {
+		t.Logf("too slow to observe the stalled scrapes before the write timeout; skipping the 503 check")
+	}
+
+	expectClosed := func(name string, conns []net.Conn, by time.Time) {
+		t.Helper()
+		open := 0
+		for _, c := range conns {
+			_ = c.SetReadDeadline(by)
+			if _, err := io.Copy(io.Discard, c); errors.Is(err, os.ErrDeadlineExceeded) {
+				open++
+			}
+		}
+		if open > 0 {
+			t.Errorf("%s: %d of %d connections still open", name, open, len(conns))
+		}
+	}
+	expectClosed("idle keep-alive", idle, time.Now().Add(lim.idle+slack))
+	expectClosed("declared body never sent", bodyless, time.Now().Add(lim.read+slack))
+
+	by := stallStart.Add(lim.write + lim.idle + slack)
+	open, complete, truncated := 0, 0, 0
+	// Reading from the stalled connections before the server gave up on
+	// them would let the scrapes finish; the slots coming free says it did.
+	for status("/metrics") != http.StatusOK {
+		if time.Now().After(by) {
+			t.Fatalf("/metrics still refuses scrapes %v after %d stalled", time.Since(stallStart), n)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	type outcome struct {
+		raw []byte
+		err error
+	}
+	outcomes := make([]outcome, n)
+	var wg sync.WaitGroup
+	for i, c := range stalled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = c.SetReadDeadline(by)
+			raw, err := io.ReadAll(c)
+			outcomes[i] = outcome{raw, err}
+		}()
+	}
+	wg.Wait()
+	for _, o := range outcomes {
+		if errors.Is(o.err, os.ErrDeadlineExceeded) {
+			open++
+			continue
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(o.raw)), nil)
+		if err != nil {
+			truncated++
+			continue
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		switch {
+		case resp.StatusCode != http.StatusOK:
+		case err != nil:
+			truncated++
+		default:
+			complete++
+		}
+	}
+	if open > 0 {
+		t.Errorf("unread /metrics: %d of %d connections still open", open, n)
+	}
+	if complete > 0 {
+		t.Errorf("unread /metrics: %d scrapes ran to completion; the write timeout cut none of them off", complete)
+	}
+	if truncated == 0 || truncated > maxScrapesInFlight {
+		t.Errorf("unread /metrics: %d scrapes were cut off mid-body, want 1..%d", truncated, maxScrapesInFlight)
+	}
+}
+
+func TestDefaultServerLimitsLeaveNoTimeoutUnset(t *testing.T) {
+	lim := defaultServerLimits
+	if lim.read <= 0 || lim.write <= 0 || lim.idle <= 0 {
+		t.Fatalf("a zero limit means no timeout: %+v", lim)
 	}
 }
