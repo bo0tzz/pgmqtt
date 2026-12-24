@@ -57,14 +57,60 @@ const endSessionTimeout = 15 * time.Second
 //
 // It all runs in one transaction that starts by locking the row on
 // (client, token, owner). If the row no longer matches, a newer
-// connection owns the session and nothing is done. If the will cannot be
-// published the transaction rolls back and the row is left exactly as it
-// was, still owned, for the next attempt: a will is never dropped because
-// publishing it failed, and never published for a session that was not
-// ended.
+// connection owns the session and nothing is done.
+//
+// If the will cannot be published, that transaction rolls back and a
+// second one ends the session without it: the session must not outlive
+// its expiry because of its will [MQTT-4.1.0-2], and a will is never
+// dropped because publishing it failed. The will stays in the row, due
+// now, for FireDueWills to retry. A session that ends with its connection
+// loses everything but that row, which goes once the will is out. Only
+// if the second transaction fails too is the row left as it was, still
+// owned, for the next attempt.
 //
 // Returns whether the session was ended by this call.
 func (e *Engine) endSession(ctx context.Context, s sessionEnd) (bool, error) {
+	ended, err := e.endSessionTx(ctx, s, false)
+	var failed *willPublishError
+	if !errors.As(err, &failed) || errors.Is(ctx.Err(), context.Canceled) {
+		return ended, err
+	}
+	e.countWillPublishFailed()
+	// ctx may be what failed the publish, by running out.
+	holdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), holdWillTimeout)
+	defer cancel()
+	ended, holdErr := e.endSessionTx(holdCtx, s, true)
+	if holdErr != nil {
+		return false, errors.Join(err, holdErr)
+	}
+	if ended {
+		e.logger.Error("will could not be published; its session is ended and the will is kept for retry",
+			"client", s.ClientID, "topic", s.Will.Topic, "err", failed.err)
+	}
+	return ended, nil
+}
+
+// holdWillTimeout bounds the transaction that ends a session whose will
+// could not be published. It publishes nothing, so it is short.
+const holdWillTimeout = 5 * time.Second
+
+// willPublishError is endSessionTx failing at or after the publish of the
+// will, with the session's lock held: the will is not out, and the
+// session can still be ended without it.
+type willPublishError struct{ err error }
+
+func (w *willPublishError) Error() string { return "publish will: " + w.err.Error() }
+func (w *willPublishError) Unwrap() error { return w.err }
+
+func (e *Engine) countWillPublishFailed() {
+	if e.metrics != nil {
+		e.metrics.WillPublishFailedTotal.Inc()
+	}
+}
+
+// endSessionTx is one attempt at endSession. With holdWill it does not
+// publish a will that is due, and keeps it in the row as due now.
+func (e *Engine) endSessionTx(ctx context.Context, s sessionEnd, holdWill bool) (ended bool, err error) {
 	tx, err := e.beginTxTimed(ctx, pgx.TxOptions{})
 	if err != nil {
 		return false, err
@@ -96,7 +142,12 @@ func (e *Engine) endSession(ctx context.Context, s sessionEnd) (bool, error) {
 		willRes   publishResult
 		published bool
 	)
-	if s.Will != nil && delay == 0 {
+	if s.Will != nil && delay == 0 && !holdWill {
+		defer func() {
+			if err != nil {
+				err = &willPublishError{err}
+			}
+		}()
 		willRes, err = e.publishTx(ctx, tx, publishCore{
 			Topic:      s.Will.Topic,
 			Payload:    s.Will.Payload,
@@ -110,7 +161,8 @@ func (e *Engine) endSession(ctx context.Context, s sessionEnd) (bool, error) {
 		published = true
 	}
 
-	if ends {
+	keepWill := s.Will != nil && !published
+	if ends && !keepWill {
 		// deliveries does not cascade from sessions (migration 0006).
 		if _, err := tx.Exec(ctx, `DELETE FROM deliveries WHERE client_id=$1`, s.ClientID); err != nil {
 			return false, err
@@ -122,13 +174,13 @@ func (e *Engine) endSession(ctx context.Context, s sessionEnd) (bool, error) {
 		// expiry_interval is rewritten with the interval that was
 		// applied (a DISCONNECT may have changed it), NULL for "never",
 		// so the row alone says what its session_expires_at should be.
-		keepWill := s.Will != nil && !published
 		if _, err := tx.Exec(ctx, `
 			UPDATE sessions SET
 				connected=false,
 				broker_id=NULL,
 				last_seen=now(),
 				will_fire_at       = CASE WHEN $2 THEN now() + $3::bigint * interval '1 second' END,
+				will_retry_at      = NULL,
 				session_expires_at = CASE WHEN $4 THEN now() + $5::bigint * interval '1 second' END,
 				expiry_interval    = CASE WHEN $4 THEN LEAST($5::bigint, 2147483646)::int END,
 				will_topic      = CASE WHEN $2 THEN will_topic END,
@@ -141,9 +193,14 @@ func (e *Engine) endSession(ctx context.Context, s sessionEnd) (bool, error) {
 		`, s.ClientID, keepWill, int64(delay), s.Expiry != nil, int64(expirySeconds(s.Expiry))); err != nil {
 			return false, err
 		}
-		// QoS 0 is not queued for a session with no connection, so what
-		// was queued for this one and not yet sent goes with it.
-		if _, err := tx.Exec(ctx,
+		if ends {
+			// The session is over and only its row stays, for the will.
+			if err := deleteSessionState(ctx, tx, s.ClientID); err != nil {
+				return false, err
+			}
+		} else if _, err := tx.Exec(ctx,
+			// QoS 0 is not queued for a session with no connection, so what
+			// was queued for this one and not yet sent goes with it.
 			`DELETE FROM deliveries WHERE client_id=$1 AND qos=0 AND state=0`, s.ClientID); err != nil {
 			return false, err
 		}
@@ -357,11 +414,12 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 // FireDueWills publishes every scheduled will whose time has come, each
 // in its own transaction with the clearing of its row, so one will
 // failing to publish neither loses that will nor holds up the others.
-// Returns how many were published.
+// A will that fails is tried again later, at growing intervals, for as
+// long as it takes. Returns how many were published.
 func (e *Engine) FireDueWills(ctx context.Context) (int, error) {
 	rows, err := e.pool.Query(ctx, `
 		SELECT client_id FROM sessions
-		 WHERE will_fire_at <= now() AND will_topic IS NOT NULL AND NOT connected
+		 WHERE `+dueWill+`
 	`)
 	if err != nil {
 		return 0, err
@@ -374,7 +432,13 @@ func (e *Engine) FireDueWills(ctx context.Context) (int, error) {
 	for _, clientID := range due {
 		ok, err := e.fireDueWill(ctx, clientID)
 		if err != nil {
-			e.logger.Warn("fire delayed will", "client", clientID, "err", err)
+			e.countWillPublishFailed()
+			retryIn, deferErr := e.deferWillRetry(ctx, clientID)
+			if deferErr != nil {
+				e.logger.Warn("hold back retry of will", "client", clientID, "err", deferErr)
+			}
+			e.logger.Warn("will could not be published; it is kept for retry",
+				"client", clientID, "retry_in", retryIn.Round(time.Second), "err", err)
 			continue
 		}
 		if ok {
@@ -384,6 +448,56 @@ func (e *Engine) FireDueWills(ctx context.Context) (int, error) {
 	return fired, nil
 }
 
+// dueWill is the condition under which a row's will is to be published
+// now. NOT connected: a client that came back owns the row again, and its
+// will_* are the new connection's.
+const dueWill = `will_fire_at <= now() AND will_topic IS NOT NULL AND NOT connected
+	AND (will_retry_at IS NULL OR will_retry_at <= now())`
+
+const (
+	willRetryMin = time.Second
+	willRetryMax = time.Minute
+)
+
+// deferWillRetry holds clientID's due will back after a failed attempt,
+// for as long as the will is overdue, within [willRetryMin, willRetryMax].
+// So the wait doubles from one failure to the next without the row having
+// to count them. It is stored in the row, so the brokers share it: one of
+// them retries, not each. Returns the wait, 0 if the will is no longer due.
+func (e *Engine) deferWillRetry(ctx context.Context, clientID string) (time.Duration, error) {
+	var seconds float64
+	err := e.pool.QueryRow(ctx, `
+		UPDATE sessions SET will_retry_at = now() + LEAST(GREATEST(now() - will_fire_at,
+		           $2::float8 * interval '1 second'), $3::float8 * interval '1 second')
+		 WHERE client_id=$1 AND `+dueWill+`
+		RETURNING extract(epoch FROM will_retry_at - now())::float8
+	`, clientID, willRetryMin.Seconds(), willRetryMax.Seconds()).Scan(&seconds)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
+}
+
+// WillOverdueAfter is how long past its time a will must be to count in
+// pgmqtt_wills_overdue: longer than a will waits for the janitor, or for
+// a single retry early in the backoff.
+const WillOverdueAfter = 30 * time.Second
+
+// OverdueWills counts the wills that became due more than
+// WillOverdueAfter ago and are still to be published.
+func (e *Engine) OverdueWills(ctx context.Context) (int64, error) {
+	var n int64
+	err := e.pool.QueryRow(ctx, `
+		SELECT count(*) FROM sessions
+		 WHERE will_topic IS NOT NULL AND NOT connected
+		   AND will_fire_at <= now() - $1::float8 * interval '1 second'
+	`, WillOverdueAfter.Seconds()).Scan(&n)
+	return n, err
+}
+
 func (e *Engine) fireDueWill(ctx context.Context, clientID string) (bool, error) {
 	tx, err := e.beginTxTimed(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -391,13 +505,11 @@ func (e *Engine) fireDueWill(ctx context.Context, clientID string) (bool, error)
 	}
 	defer tx.Rollback(ctx)
 
-	// SKIP LOCKED: another janitor has this one. NOT connected: a client
-	// that came back owns the row again, and its will_* are the new
-	// connection's.
+	// SKIP LOCKED: another janitor has this one.
 	var one int
 	err = tx.QueryRow(ctx, `
 		SELECT 1 FROM sessions
-		 WHERE client_id=$1 AND will_fire_at <= now() AND will_topic IS NOT NULL AND NOT connected
+		 WHERE client_id=$1 AND `+dueWill+`
 		   FOR UPDATE SKIP LOCKED
 	`, clientID).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -412,7 +524,7 @@ func (e *Engine) fireDueWill(ctx context.Context, clientID string) (bool, error)
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE sessions SET will_fire_at=NULL,
+		UPDATE sessions SET will_fire_at=NULL, will_retry_at=NULL,
 		    will_topic=NULL, will_payload=NULL, will_qos=NULL,
 		    will_retain=NULL, will_delay=NULL, will_properties=NULL
 		 WHERE client_id=$1

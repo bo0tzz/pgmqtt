@@ -490,6 +490,11 @@ func (j *Janitor) refreshStateGauges(ctx context.Context) error {
 		}
 		q.gauge.Set(float64(n))
 	}
+	overdue, err := j.eng.OverdueWills(ctx)
+	if err != nil {
+		return err
+	}
+	j.metrics.WillsOverdue.Set(float64(overdue))
 	return nil
 }
 

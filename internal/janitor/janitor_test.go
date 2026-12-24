@@ -637,6 +637,15 @@ func TestJanitorRefreshStateGauges(t *testing.T) {
 	`, l.BrokerID()); err != nil {
 		t.Fatalf("seed sessions: %v", err)
 	}
+	// A will a minute overdue, held back so that this Tick does not
+	// publish it before it is counted.
+	if _, err := mh.Pool.Exec(ctx, `
+		UPDATE sessions SET will_topic='w/c3', will_payload='offline', will_qos=0, will_retain=false,
+		       will_fire_at = now() - interval '1 minute', will_retry_at = now() + interval '1 minute'
+		 WHERE client_id='c3'
+	`); err != nil {
+		t.Fatalf("seed overdue will: %v", err)
+	}
 	if _, err := mh.Pool.Exec(ctx, `
 		INSERT INTO subscriptions(client_id, topic_filter, qos)
 		VALUES ('c1', 'a/+', 1), ('c1', 'b/+', 1),
@@ -687,6 +696,7 @@ func TestJanitorRefreshStateGauges(t *testing.T) {
 		{"pgmqtt_retained_count", mtx.RetainedCount, 2},
 		{"pgmqtt_inbound_qos2_pending", mtx.InboundQoS2Pending, 4},
 		{"pgmqtt_messages_count", mtx.MessagesCount, 3},
+		{"pgmqtt_wills_overdue", mtx.WillsOverdue, 1},
 	}
 	for _, c := range checks {
 		var pb dto.Metric

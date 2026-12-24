@@ -557,6 +557,7 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 				will_delay=$10,
 				will_properties=$11,
 				will_fire_at=NULL,
+				will_retry_at=NULL,
 				session_expires_at=NULL,
 				session_token=gen_random_uuid(),
 				last_seen=now()
@@ -642,6 +643,7 @@ func (c *Conn) publishOwedWill(ctx context.Context, tx pgx.Tx) (*rowWill, error)
 		}
 		c.eng.logger.Error("will owed by the previous connection could not be published; dropped",
 			"client", c.clientID, "err", err)
+		c.eng.countWillPublishFailed()
 		if c.eng.metrics != nil {
 			c.eng.metrics.WillsDroppedAtConnectTotal.Inc()
 		}
