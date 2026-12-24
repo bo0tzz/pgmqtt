@@ -783,9 +783,11 @@ func (c *Conn) finish(cause error) {
 	ended, err := c.eng.endSession(ctx, end)
 	switch {
 	case err != nil:
-		c.eng.keepUnrecordedEnd(end)
+		c.eng.rememberEnd(end, false)
 		c.eng.logger.Warn("end session; it will be tried again", "client", c.clientID, "err", err)
-	case !ended:
+	case ended:
+		c.eng.rememberEnd(end, true)
+	default:
 		c.eng.logger.Debug("session already taken over or ended", "client", c.clientID)
 	}
 }

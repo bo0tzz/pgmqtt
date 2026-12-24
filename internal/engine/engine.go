@@ -104,9 +104,9 @@ type Engine struct {
 	connsMu     sync.RWMutex
 	conns       map[string]*Conn // client_id -> *Conn
 
-	// unrecordedEnds: see keepUnrecordedEnd. Keyed by session token.
-	unrecordedMu   sync.Mutex
-	unrecordedEnds map[uuid.UUID]sessionEnd
+	// ends: see rememberEnd. Keyed by session token.
+	endsMu sync.Mutex
+	ends   map[uuid.UUID]rememberedEnd
 	openConns   atomic.Int64     // accepted-but-not-yet-closed sockets, regardless of CONNECT state
 
 	// Runtime-tunable knobs. Stored as atomics so test setters don't race
