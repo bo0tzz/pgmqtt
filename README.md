@@ -164,7 +164,7 @@ A broker applies its migrations when it starts, so a rolling upgrade
 has old and new Pods on the new schema for a while. Usually that is
 safe. One migration is not:
 
-**`0023_topic_hash_keys`** (the first release after 0.3.0) keys
+**`0023_topic_hash_keys`** (new in 0.4.0) keys
 `subscriptions` and `retained` on a SHA-256 of the filter or topic
 (`filter_hash`, `topic_hash`, stored generated columns) instead of its
 text, so that topics of any length MQTT allows can be stored.
