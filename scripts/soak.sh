@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Soak the broker with traffic while killing pgmqttd Pods on a fixed cadence,
-# then assert the cmd/soak rig reports zero loss / dups for QoS≥1.
+# and exit with cmd/soak's verdict (AGENTS.md, "What fails a soak").
 #
 # Usage (against a kind cluster with a running pgmqtt release):
 #   PGMQTT_NS=mqtt ./scripts/soak.sh 10m 1000 1
