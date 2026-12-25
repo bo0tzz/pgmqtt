@@ -235,22 +235,6 @@ text, so that topics of any length MQTT allows can be stored.
   Logical replication does not carry the migration to a subscriber;
   keeping its tables compatible with the new stream is up to you.
 
-### Chart changes after 0.4.0
-
-- `podDisruptionBudget.maxUnavailable: 0` now renders `maxUnavailable: 0`,
-  which blocks every eviction of a broker Pod, node drains included. It
-  rendered nothing before, and the budget fell back to `minAvailable`.
-  A budget also gets only one of the two fields now: when
-  `maxUnavailable` is set, `minAvailable` is left out.
-- `service.type` and `ui.service.type` no longer accept `ExternalName`.
-  The chart never rendered a valid Service of that type.
-- `service.loadBalancerSourceRanges` with any `service.type` but
-  `LoadBalancer` fails the render. The API server refused that Service
-  before.
-- The render fails when `autoscaling.minReplicas` is greater than
-  `maxReplicas`, when both listeners are enabled on one port, and when
-  `metrics.port` is the port of an enabled listener.
-
 ## Development
 
 ```bash

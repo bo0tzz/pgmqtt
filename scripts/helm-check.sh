@@ -330,8 +330,8 @@ pdb_cases() {
     render pdb-percent \
         --set database.url='postgres://x/y' \
         --set replicaCount=4 \
-        --set-string podDisruptionBudget.minAvailable=50%
-    pdb_has pdb-percent 'minAvailable: "50%"'
+        --set-string podDisruptionBudget.minAvailable=050%
+    pdb_has pdb-percent 'minAvailable: "050%"'
 
     # The API server takes a string only as a percentage.
     render pdb-digit-string \
@@ -340,7 +340,7 @@ pdb_cases() {
         --set-string podDisruptionBudget.maxUnavailable=010
     pdb_has pdb-digit-string 'maxUnavailable: 10'
 
-    # A budget with neither field is valid and allows every eviction.
+    # A budget with neither field is valid. It blocks every eviction.
     render pdb-neither \
         --set database.url='postgres://x/y' \
         --set-string podDisruptionBudget.minAvailable=
@@ -355,6 +355,9 @@ pdb_cases() {
     refuses pdb-percent-over-100 'podDisruptionBudget' \
         --set database.url='postgres://x/y' \
         --set-string podDisruptionBudget.maxUnavailable=101%
+    refuses pdb-count-over-int32 'podDisruptionBudget' \
+        --set database.url='postgres://x/y' \
+        --set podDisruptionBudget.maxUnavailable=2147483648
     refuses pdb-not-a-count 'podDisruptionBudget' \
         --set database.url='postgres://x/y' \
         --set-string podDisruptionBudget.minAvailable=half
@@ -426,7 +429,7 @@ service_cases() {
         --set service.type=NodePort \
         --set 'service.loadBalancerSourceRanges={10.0.0.0/8}'
 
-    # The chart renders a selector, which an ExternalName Service cannot have.
+    # The chart sets no spec.externalName, which that type requires.
     refuses service-externalname 'service' \
         --set database.url='postgres://x/y' \
         --set service.type=ExternalName
@@ -456,9 +459,9 @@ hpa_cases() {
         --set database.url='postgres://x/y' \
         --set autoscaling.enabled=true \
         --set autoscaling.targetCPUUtilizationPercentage=150 \
-        --set-string autoscaling.targetMemoryUtilizationPercentage=70
+        --set-string autoscaling.targetMemoryUtilizationPercentage=080
     has hpa-targets 'averageUtilization: 150'
-    has hpa-targets 'averageUtilization: 70'
+    has hpa-targets 'averageUtilization: 80'
 
     refuses hpa-target-not-a-number 'targetCPUUtilizationPercentage' \
         --set database.url='postgres://x/y' \

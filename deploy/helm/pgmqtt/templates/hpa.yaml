@@ -27,7 +27,7 @@ spec:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: {{ int $cpu }}
+          averageUtilization: {{ include "pgmqtt.decimal" $cpu }}
     {{- end }}
     {{- if include "pgmqtt.isSet" $memory }}
     - type: Resource
@@ -35,7 +35,7 @@ spec:
         name: memory
         target:
           type: Utilization
-          averageUtilization: {{ int $memory }}
+          averageUtilization: {{ include "pgmqtt.decimal" $memory }}
     {{- end }}
     {{- with .Values.autoscaling.customMetrics }}
     {{- toYaml . | nindent 4 }}

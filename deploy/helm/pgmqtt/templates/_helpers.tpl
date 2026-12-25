@@ -110,16 +110,25 @@ true
 {{- end -}}
 
 {{/*
+A number given as a number or as a string of digits. `int` alone reads a
+string with a leading zero as octal.
+*/}}
+{{- define "pgmqtt.decimal" -}}
+{{- if kindIs "string" . -}}
+{{- atoi . -}}
+{{- else -}}
+{{- int . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 A PodDisruptionBudget count or percentage. The API server takes a string
 only as a percentage, so a string of digits is rendered as a number.
 */}}
 {{- define "pgmqtt.intOrPercent" -}}
-{{- if not (kindIs "string" .) -}}
-{{- int . -}}
-{{- else if hasSuffix "%" . -}}
+{{- if and (kindIs "string" .) (hasSuffix "%" .) -}}
 {{- . | quote -}}
 {{- else -}}
-{{- /* `int` reads a leading zero as octal */ -}}
-{{- atoi . -}}
+{{- include "pgmqtt.decimal" . -}}
 {{- end -}}
 {{- end -}}

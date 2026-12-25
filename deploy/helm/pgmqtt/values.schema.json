@@ -162,16 +162,16 @@
         "minAvailable": {
           "description": "A Pod count, or a percentage as a string (\"50%\"). Empty or null leaves the field out.",
           "oneOf": [
-            { "type": "integer", "minimum": 0 },
-            { "type": "string", "pattern": "^([0-9]+|[0-9]{1,2}%|100%)?$" },
+            { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+            { "type": "string", "pattern": "^([0-9]{1,9}|0*[0-9]{1,2}%|0*100%)?$" },
             { "type": "null" }
           ]
         },
         "maxUnavailable": {
           "description": "A Pod count, or a percentage as a string (\"50%\"). Empty or null leaves the field out.",
           "oneOf": [
-            { "type": "integer", "minimum": 0 },
-            { "type": "string", "pattern": "^([0-9]+|[0-9]{1,2}%|100%)?$" },
+            { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+            { "type": "string", "pattern": "^([0-9]{1,9}|0*[0-9]{1,2}%|0*100%)?$" },
             { "type": "null" }
           ]
         }
@@ -187,16 +187,16 @@
         "targetCPUUtilizationPercentage": {
           "description": "Percent of the Pods' requests, which may exceed 100. Empty or null leaves the metric out.",
           "oneOf": [
-            { "type": "integer", "minimum": 1 },
-            { "type": "string", "pattern": "^([1-9][0-9]*)?$" },
+            { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            { "type": "string", "pattern": "^(0*[1-9][0-9]{0,8})?$" },
             { "type": "null" }
           ]
         },
         "targetMemoryUtilizationPercentage": {
           "description": "Percent of the Pods' requests, which may exceed 100. Empty or null leaves the metric out.",
           "oneOf": [
-            { "type": "integer", "minimum": 1 },
-            { "type": "string", "pattern": "^([1-9][0-9]*)?$" },
+            { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            { "type": "string", "pattern": "^(0*[1-9][0-9]{0,8})?$" },
             { "type": "null" }
           ]
         },

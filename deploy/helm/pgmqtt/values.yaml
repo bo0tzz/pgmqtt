@@ -182,11 +182,10 @@ grafana:
 ## renders minAvailable=0 instead, because a budget of 1 would block every
 ## node drain.
 ##
-## Both fields take a Pod count or a percentage ("50%"). The budget gets
-## one of them: maxUnavailable when it is set, minAvailable otherwise. 0
-## counts as set, and maxUnavailable: 0 blocks every eviction. With both
-## empty the budget is rendered without either field and allows every
-## eviction.
+## Both take a Pod count or a percentage ("50%"). maxUnavailable, when
+## set, replaces minAvailable. With both empty the budget blocks every
+## eviction, as maxUnavailable: 0 does; to allow them all, set
+## minAvailable: 0 or enabled: false.
 podDisruptionBudget:
   enabled: true
   minAvailable: 1
@@ -195,12 +194,8 @@ podDisruptionBudget:
 ## HorizontalPodAutoscaler. Off by default — enable once metrics are scraped.
 ## CPU is the cheapest signal; for connection-driven scaling use the custom
 ## metrics block (e.g. against `pgmqtt_connections` from the ServiceMonitor).
-##
-## The two targets are percentages of the Pods' resource requests, so a
-## memory target needs resources.requests.memory and values over 100 are
-## allowed. Empty leaves that metric out. With both empty and no
-## customMetrics the HPA is rendered without metrics, and Kubernetes then
-## scales on CPU at 80%.
+## An empty target leaves that metric out. With no metrics at all,
+## Kubernetes scales on CPU at 80%.
 autoscaling:
   enabled: false
   minReplicas: 2
