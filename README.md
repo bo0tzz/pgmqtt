@@ -32,6 +32,24 @@ of it: a broker that cannot take its own lock back within 20 s exits,
 so a Postgres outage longer than that restarts every broker Pod.
 Neither figure is configurable.
 
+A client that sends DISCONNECT discards its will, and a v5 client may
+change its Session Expiry Interval there. The broker writes both to
+Postgres when it records the end of the session. If Postgres is
+unreachable at that moment, the broker keeps what the client asked for
+in memory and records it when Postgres is back (it retries every 5 s,
+and when the same client reconnects to it). It also keeps it for two
+minutes after it was recorded, in case a failover loses that
+transaction. Two cases are not covered, because the DISCONNECT then
+exists only in the memory of a broker that can no longer act on it:
+
+- The broker dies, or exits because Postgres was away for more than
+  20 s, before it recorded the end. A surviving or restarted Pod ends
+  the session from its row: the discarded will is published, and the
+  expiry from CONNECT applies.
+- The client reconnects to another Pod before its old Pod recorded the
+  end. The other Pod takes over the session as the row describes it: a
+  session that the DISCONNECT ended can be resumed.
+
 A will that cannot be published is kept, for as long as it takes,
 unless its client reconnects first. If Postgres refuses the will when
 its session ends, the session still ends on time (ownership released,

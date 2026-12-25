@@ -56,6 +56,8 @@ type Conn struct {
 	keepalive       time.Duration
 	cleanStart      bool
 	willTopic       string
+	willDiscarded   bool
+	expiryChanged   bool
 	willPayload     []byte
 	willQoS         byte
 	willRetain      bool
@@ -782,12 +784,13 @@ func (c *Conn) finish(cause error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), endSessionTimeout)
 	defer cancel()
-	ended, err := c.eng.endSession(ctx, c.sessionEnd())
+	end := c.sessionEnd()
+	c.eng.rememberEnd(end)
+	ended, err := c.eng.endSession(ctx, end)
+	c.eng.endAttempted(end, err)
 	switch {
 	case err != nil:
-		// The row still names this broker with no connection behind it;
-		// endOrphanedSessions picks it up.
-		c.eng.logger.Warn("end session", "client", c.clientID, "err", err)
+		c.eng.logger.Warn("end session; it will be tried again", "client", c.clientID, "err", err)
 	case !ended:
 		c.eng.logger.Debug("session already taken over or ended", "client", c.clientID)
 	}
@@ -808,6 +811,7 @@ func (c *Conn) handleGracefulDisconnect(_ context.Context, pk *packets.Packet) e
 		suppressWill = false
 	}
 	if suppressWill {
+		c.willDiscarded = c.willTopic != ""
 		c.willTopic = ""
 	}
 	// v5 [MQTT-3.14.2.2.2]: a DISCONNECT may override SessionExpiryInterval.
@@ -834,6 +838,7 @@ func (c *Conn) handleGracefulDisconnect(_ context.Context, pk *packets.Packet) e
 			})
 		} else {
 			c.sessionExpiry = &v
+			c.expiryChanged = true
 		}
 	}
 	c.gracefulRequested.Store(true)

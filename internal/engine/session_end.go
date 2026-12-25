@@ -37,6 +37,10 @@ type sessionEnd struct {
 	// normal DISCONNECT.
 	Will      *willMessage
 	WillDelay uint32
+	// WillDiscarded and ExpiryChanged say what a DISCONNECT changed, which
+	// the session's row does not know until its end is recorded.
+	WillDiscarded bool
+	ExpiryChanged bool
 }
 
 // endSessionTimeout bounds one endSession. It is generous because a
@@ -277,6 +281,8 @@ func (c *Conn) sessionEnd() sessionEnd {
 			s.Expiry = &zero
 		}
 	}
+	s.WillDiscarded = c.willDiscarded
+	s.ExpiryChanged = c.expiryChanged
 	if c.willTopic != "" {
 		s.Will = &willMessage{
 			Topic:   c.willTopic,
@@ -380,10 +386,9 @@ func (e *Engine) EndSessionsOfBroker(ctx context.Context, brokerID uuid.UUID) (i
 const orphanGrace = 2 * connectTimeout
 
 // endOrphanedSessions ends sessions whose row names this broker but that
-// no local connection holds. Such a row is left behind whenever the end
-// of a connection could not be recorded (Postgres was unreachable at that
-// moment), and without this nothing would ever fire its will or let it
-// expire while this broker lives.
+// no local connection holds. It goes by the row, which for most of them
+// is all there is, and by what this broker remembers of how the client
+// left (rememberedEnd).
 func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 	self := e.BrokerID()
 	if self == uuid.Nil {
@@ -404,7 +409,20 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 		if c, ok := e.ConnFor(r.clientID); ok && c.sessionToken == r.token {
 			continue
 		}
-		ended, err := e.endSession(ctx, sessionEndFromRow(self, r))
+		end := sessionEndFromRow(self, r)
+		if remembered, ok := e.rememberedEndOf(r.clientID, r.token); ok {
+			if remembered.recordedAt.IsZero() {
+				continue
+			}
+			// The row is back as it was before its end was recorded.
+			if remembered.end.WillDiscarded {
+				end.Will = nil
+			}
+			if remembered.end.ExpiryChanged {
+				end.Expiry = remembered.end.after(time.Since(remembered.closedAt)).Expiry
+			}
+		}
+		ended, err := e.endSession(ctx, end)
 		if err != nil {
 			e.logger.Warn("end orphaned session", "client", r.clientID, "err", err)
 			continue
@@ -414,6 +432,144 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// rememberedEnd is the end of a client's last connection to this broker,
+// kept in memory for as long as the session's row may not say it.
+//
+// The row cannot stand in for it: a DISCONNECT may have discarded the
+// will the row still holds [MQTT-3.1.2-10], or changed the Session Expiry
+// Interval, and until the end is recorded that is known nowhere else. It
+// is lost with this process, and whoever ends the session then (a peer's
+// reap) goes by the row.
+type rememberedEnd struct {
+	end      sessionEnd
+	closedAt time.Time
+	// failed: the connection's own attempt to record the end is over
+	// and did not succeed, so it is the sweep's to retry.
+	failed bool
+	// recordedAt is zero until the end is recorded. Then only what the
+	// DISCONNECT changed is kept, without the will, for rememberEndFor:
+	// a failover can lose the transaction that recorded it and bring the
+	// row back as it was.
+	recordedAt time.Time
+}
+
+// rememberEndFor outlasts the time a broker takes to notice a failover
+// and sweep its orphaned rows.
+const rememberEndFor = 2 * time.Minute
+
+// retryEndTimeout bounds one later attempt to record an end. It is short
+// because the sweep and a CONNECT wait for it.
+const retryEndTimeout = 5 * time.Second
+
+// rememberEnd is called before the first attempt to record s.
+func (e *Engine) rememberEnd(s sessionEnd) {
+	e.endsMu.Lock()
+	defer e.endsMu.Unlock()
+	if e.ends == nil {
+		e.ends = make(map[string]*rememberedEnd)
+	}
+	e.ends[s.ClientID] = &rememberedEnd{end: s, closedAt: time.Now()}
+}
+
+// endAttempted is called with the outcome of an attempt to record s.
+func (e *Engine) endAttempted(s sessionEnd, err error) {
+	e.endsMu.Lock()
+	defer e.endsMu.Unlock()
+	r := e.ends[s.ClientID]
+	if r == nil || r.end.Token != s.Token || !r.recordedAt.IsZero() {
+		return
+	}
+	switch {
+	case err != nil:
+		r.failed = true
+	case s.WillDiscarded || s.ExpiryChanged:
+		r.end.Will = nil
+		r.recordedAt = time.Now()
+	default:
+		delete(e.ends, s.ClientID)
+	}
+}
+
+// rememberedEndOf returns a copy of what is remembered for the session.
+func (e *Engine) rememberedEndOf(clientID string, token uuid.UUID) (rememberedEnd, bool) {
+	e.endsMu.Lock()
+	defer e.endsMu.Unlock()
+	r := e.ends[clientID]
+	if r == nil || r.end.Token != token {
+		return rememberedEnd{}, false
+	}
+	return *r, true
+}
+
+// recordFailedEnds tries again to end the sessions whose end could not
+// be recorded when their connection closed, and forgets the ends that
+// were recorded long enough ago.
+func (e *Engine) recordFailedEnds(ctx context.Context) {
+	e.endsMu.Lock()
+	var failed []rememberedEnd
+	for clientID, r := range e.ends {
+		switch {
+		case r.recordedAt.IsZero():
+			if r.failed {
+				failed = append(failed, *r)
+			}
+		case time.Since(r.recordedAt) > rememberEndFor:
+			delete(e.ends, clientID)
+		}
+	}
+	e.endsMu.Unlock()
+	for _, r := range failed {
+		// What failed one most likely fails the rest, each after a wait.
+		if err := e.recordRememberedEnd(ctx, r); err != nil {
+			return
+		}
+	}
+}
+
+// recordEndBeforeConnect records the end of clientID's last connection
+// here, if that is still to do, so that the CONNECT that follows judges
+// a row that says how the client left.
+func (e *Engine) recordEndBeforeConnect(ctx context.Context, clientID string) {
+	e.endsMu.Lock()
+	r := e.ends[clientID]
+	var pending rememberedEnd
+	if r != nil && r.recordedAt.IsZero() {
+		pending = *r
+	}
+	e.endsMu.Unlock()
+	if pending.end.ClientID != "" {
+		_ = e.recordRememberedEnd(ctx, pending)
+	}
+}
+
+func (e *Engine) recordRememberedEnd(ctx context.Context, r rememberedEnd) error {
+	ctx, cancel := context.WithTimeout(ctx, retryEndTimeout)
+	defer cancel()
+	ended, err := e.endSession(ctx, r.end.after(time.Since(r.closedAt)))
+	e.endAttempted(r.end, err)
+	if err != nil {
+		e.logger.Warn("end session, retried", "client", r.end.ClientID, "err", err)
+		return err
+	}
+	if ended {
+		e.logger.Info("recorded the end of a session late", "client", r.end.ClientID,
+			"after", time.Since(r.closedAt).Round(time.Millisecond))
+	}
+	return nil
+}
+
+// after is s as it is to be recorded when the connection has been closed
+// for d already: its intervals count from the close.
+func (s sessionEnd) after(d time.Duration) sessionEnd {
+	gone := uint32(min(d/time.Second, math.MaxUint32))
+	if s.Expiry != nil {
+		left := *s.Expiry - min(*s.Expiry, gone)
+		s.Expiry = &left
+	}
+	s.WillDelay -= min(s.WillDelay, gone)
+	return s
 }
 
 // FireDueWills publishes every scheduled will whose time has come, each
