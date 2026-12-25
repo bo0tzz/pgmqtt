@@ -49,6 +49,7 @@ go build -o "$ROOT/pgmqttd" ./cmd/pgmqttd
 
 echo "==> launching broker (will run migrations)"
 PGMQTT_DATABASE_URL="$DB_URL" PGMQTT_TCP_ADDR=127.0.0.1:11883 PGMQTT_WS_ADDR=127.0.0.1:18083 \
+  PGMQTT_METRICS_ADDR= \
   "$ROOT/pgmqttd" >"$ROOT/.smoke-broker.log" 2>&1 &
 BROKER_PID=$!
 

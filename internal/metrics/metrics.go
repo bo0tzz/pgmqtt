@@ -734,19 +734,16 @@ var defaultServerLimits = serverLimits{
 	idle:  30 * time.Second,
 }
 
-// Serve starts an HTTP server on addr with /metrics handled. Blocks until
-// ctx is cancelled. Logs are intentionally minimal — the caller wraps.
+// Serve serves /metrics and the health endpoints on ln, which it closes.
+// Blocks until ctx is cancelled. Logs are intentionally minimal — the
+// caller wraps.
 //
 // If pool is non-nil, /healthz/ready also pings the pool with a tight
 // timeout: the K8s readinessProbe wired to this endpoint flips the Pod
 // out of the Service when Postgres is unreachable, so traffic shifts to
 // healthy peers instead of stalling on a dead listener that still
 // accepts TCP.
-func (m *Metrics) Serve(ctx context.Context, addr string, pool Pinger) error {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
+func (m *Metrics) Serve(ctx context.Context, ln net.Listener, pool Pinger) error {
 	return serve(ctx, ln, m.mux(pool), defaultServerLimits)
 }
 

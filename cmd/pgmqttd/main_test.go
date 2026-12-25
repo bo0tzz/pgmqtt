@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestFatalRecoverOperator_PanicCancelsAndFlags verifies the deferred
@@ -142,5 +147,85 @@ func TestFatalRecoverOperatorLogsPanic(t *testing.T) {
 	}
 	if !strings.Contains(out, "kaboom") {
 		t.Errorf("expected panic payload 'kaboom' in log, got:\n%s", out)
+	}
+}
+
+const runMainEnv = "PGMQTTD_TEST_RUN_MAIN"
+
+// TestMain lets a test run the real main in a child process: the test
+// binary started with runMainEnv set is the broker.
+func TestMain(m *testing.M) {
+	if os.Getenv(runMainEnv) == "1" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// The database URL points at a closed port, so a broker that got past the
+// metrics bind would fail too, but with "db open".
+func TestBrokerExitsWhenMetricsAddrCannotBeBound(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer taken.Close()
+
+	for name, addr := range map[string]string{
+		"port in use":       taken.Addr().String(),
+		"not a listen addr": "9090",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0])
+			cmd.Env = append(os.Environ(),
+				runMainEnv+"=1",
+				"PGMQTT_DATABASE_URL=postgres://pgmqtt:pgmqtt@127.0.0.1:1/pgmqtt?sslmode=disable&connect_timeout=2",
+				"PGMQTT_TCP_ADDR=127.0.0.1:0",
+				"PGMQTT_WS_ADDR=",
+				"PGMQTT_METRICS_ADDR="+addr,
+			)
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("want exit code 1, got %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), `msg="metrics listen"`) {
+				t.Errorf("exit was not for the metrics address:\n%s", out)
+			}
+			if strings.Contains(string(out), "db open") {
+				t.Errorf("broker reached Postgres before it gave up:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestMetricsServeDone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		fail bool
+	}{
+		{"shutdown", http.ErrServerClosed, false},
+		{"nil", nil, false},
+		{"accept error", errors.New("accept tcp: too many open files"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { metricsServerFailed.Store(false) })
+			metricsServerFailed.Store(false)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+			metricsServeDone(logger, cancel, tc.err)
+
+			if got := metricsServerFailed.Load(); got != tc.fail {
+				t.Errorf("metricsServerFailed = %v, want %v", got, tc.fail)
+			}
+			if cancelled := ctx.Err() != nil; cancelled != tc.fail {
+				t.Errorf("root context cancelled = %v, want %v", cancelled, tc.fail)
+			}
+		})
 	}
 }

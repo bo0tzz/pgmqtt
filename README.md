@@ -161,12 +161,12 @@ Most knobs have sensible defaults. The ones you may want to set:
 | `PGMQTT_DATABASE_URL` | (required) | Postgres connection URL |
 | `PGMQTT_TCP_ADDR` | `:1883` | MQTT-over-TCP listener |
 | `PGMQTT_WS_ADDR` | `:8083` | MQTT-over-WS listener |
-| `PGMQTT_METRICS_ADDR` | `:9090` | Prometheus `/metrics` |
+| `PGMQTT_METRICS_ADDR` | `:9090` | Prometheus `/metrics` and the health endpoints. The broker exits if it cannot listen here; empty turns them off |
 | `PGMQTT_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `PGMQTT_LOG_FORMAT` | `text` | `text` or `json` |
 | `PGMQTT_BCRYPT_COST` | `10` | Auth bcrypt cost (4–31) |
 | `PGMQTT_MAX_CONNECTIONS` | `5000` | Per-Pod connection cap. Past it, new connections are closed without a CONNACK, so clients retry |
-| `PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT` | `10000` | Undelivered messages one client may have queued, counted separately for QoS 0 and QoS 1/2. A client over either is disconnected with reason 0x97 |
+| `PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT` | `10000` | Undelivered messages one client may have queued, counted separately for QoS 0 and QoS 1/2. A client over either is disconnected with reason 0x97. At most 2147483647 |
 | `PGMQTT_MAX_FILTER_LEVELS` | `128` | Most levels a SUBSCRIBE topic filter may have. A filter with more is refused in the SUBACK (0x8F on MQTT 5, 0x80 on 3.1.1); 0 means no cap |
 | `PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC` | `5` | Connects per source address; 0 turns it off. See the proxy note above |
 | `PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN` | `30` | Failed logins per source address before it is locked out for 60 s; 0 turns it off |
