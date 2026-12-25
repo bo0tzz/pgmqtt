@@ -14,25 +14,38 @@ type pubLedger struct {
 	acked []bool
 }
 
-func (l *pubLedger) grow(seq int64) {
+func (l *pubLedger) sent(seq int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	for int64(len(l.sends)) <= seq {
 		l.sends = append(l.sends, 0)
 		l.acked = append(l.acked, false)
 	}
-}
-
-func (l *pubLedger) sent(seq int64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.grow(seq)
 	l.sends[seq]++
 }
 
 func (l *pubLedger) ack(seq int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.grow(seq)
 	l.acked[seq] = true
+}
+
+func (l *pubLedger) wrote(seq int64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return seq >= 0 && seq < int64(len(l.sends)) && l.sends[seq] > 0
+}
+
+func (l *pubLedger) ackedCount() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var n int64
+	for _, a := range l.acked {
+		if a {
+			n++
+		}
+	}
+	return n
 }
 
 func (l *pubLedger) snapshot() pubRecord {
@@ -49,86 +62,149 @@ type pubRecord struct {
 	Acked []bool
 }
 
-func (p pubRecord) ackedCount() int64 {
-	var n int64
-	for _, a := range p.Acked {
-		if a {
-			n++
-		}
-	}
-	return n
-}
-
 // seqCount is how often one subscriber received one sequence number.
 // Redelivered copies are those with DUP=1 on a resumed session: the only
 // resend MQTT 5 lets a server make.
 type seqCount struct {
 	Fresh       uint16
 	Redelivered uint16
+	// AfterProbe: the first copy came only after the reconnect the rig
+	// forces when a drain goes quiet with publishes outstanding.
+	AfterProbe bool
 }
+
+func (c seqCount) copies() int64 { return int64(c.Fresh) + int64(c.Redelivered) }
 
 type subLedger struct {
 	received atomic.Int64
 
+	// wrote says whether a publisher of this run wrote a sequence. It
+	// bounds the ledger: a stray sequence number cannot make it grow.
+	wrote func(pubID uint16, seq int64) bool
+
 	mu           sync.Mutex
-	seen         map[uint16]map[int64]seqCount
+	seen         [][]seqCount
+	unknown      int64
 	reconnects   int64
+	resumes      int64
 	sessionsLost int64
 	wrongQoS     int64
+	probing      bool
+	faults       []string
 }
 
-func newSubLedger() *subLedger {
-	return &subLedger{seen: map[uint16]map[int64]seqCount{}}
+func newSubLedger(wrote func(pubID uint16, seq int64) bool) *subLedger {
+	return &subLedger{wrote: wrote}
 }
 
 func (s *subLedger) record(pubID uint16, seq int64, redelivery bool) {
+	s.received.Add(1)
+	known := s.wrote(pubID, seq)
 	s.mu.Lock()
-	perPub := s.seen[pubID]
-	if perPub == nil {
-		perPub = map[int64]seqCount{}
-		s.seen[pubID] = perPub
+	defer s.mu.Unlock()
+	if !known {
+		s.unknown++
+		return
 	}
-	c := perPub[seq]
+	for len(s.seen) <= int(pubID) {
+		s.seen = append(s.seen, nil)
+	}
+	for int64(len(s.seen[pubID])) <= seq {
+		s.seen[pubID] = append(s.seen[pubID], seqCount{})
+	}
+	c := &s.seen[pubID][seq]
+	if c.copies() == 0 {
+		c.AfterProbe = s.probing
+	}
 	if redelivery {
 		c.Redelivered++
 	} else {
 		c.Fresh++
 	}
-	perPub[seq] = c
-	s.mu.Unlock()
+}
+
+func (s *subLedger) recordUnknown() {
 	s.received.Add(1)
+	s.mu.Lock()
+	s.unknown++
+	s.mu.Unlock()
+}
+
+func (s *subLedger) fault(msg string) {
+	s.mu.Lock()
+	s.faults = append(s.faults, msg)
+	s.mu.Unlock()
+}
+
+func (s *subLedger) hasFault() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.faults) > 0
+}
+
+func (s *subLedger) startProbe() {
+	s.mu.Lock()
+	s.probing = true
+	s.mu.Unlock()
+}
+
+// has reports whether every sequence acked in p has arrived.
+func (s *subLedger) has(pubID int, p pubRecord) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var seen []seqCount
+	if pubID < len(s.seen) {
+		seen = s.seen[pubID]
+	}
+	return outstanding(p, seen) == 0
 }
 
 func (s *subLedger) snapshot() subRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := subRecord{
-		Seen:         make(map[uint16]map[int64]seqCount, len(s.seen)),
+		Seen:         make([][]seqCount, len(s.seen)),
+		Unknown:      s.unknown,
 		Reconnects:   s.reconnects,
+		Resumes:      s.resumes,
 		SessionsLost: s.sessionsLost,
 		WrongQoS:     s.wrongQoS,
+		Faults:       append([]string(nil), s.faults...),
 	}
 	for pub, perPub := range s.seen {
-		cp := make(map[int64]seqCount, len(perPub))
-		for k, v := range perPub {
-			cp[k] = v
-		}
-		rec.Seen[pub] = cp
+		rec.Seen[pub] = append([]seqCount(nil), perPub...)
 	}
 	return rec
 }
 
 type subRecord struct {
-	Seen         map[uint16]map[int64]seqCount
+	// Seen is indexed by publisher, then sequence number.
+	Seen         [][]seqCount
+	Unknown      int64
 	Reconnects   int64
+	Resumes      int64
 	SessionsLost int64
 	WrongQoS     int64
+	Faults       []string
+}
+
+func outstanding(p pubRecord, seen []seqCount) int64 {
+	var n int64
+	for seq, acked := range p.Acked {
+		if acked && (seq >= len(seen) || seen[seq].copies() == 0) {
+			n++
+		}
+	}
+	return n
 }
 
 type subReport struct {
 	Received int64 `json:"received"`
 	// Lost counts acknowledged publishes this subscriber never got.
 	Lost int64 `json:"lost"`
+	// Stranded counts acknowledged publishes that arrived only after
+	// the rig made the subscriber reconnect at the end of the run.
+	Stranded int64 `json:"stranded"`
 	// Dups counts copies nothing in the run explains. Redelivered and
 	// PublisherResends count the copies that at-least-once delivery
 	// allows.
@@ -142,88 +218,149 @@ type subReport struct {
 	WrongQoS     int64 `json:"wrong_qos"`
 }
 
-type verdict struct {
-	Published  int64       `json:"published"`
-	Unacked    int64       `json:"sent_unacked"`
-	SubReports []subReport `json:"sub_reports"`
-	TotalLost  int64       `json:"total_lost"`
-	TotalDups  int64       `json:"total_dups"`
-	Failures   []string    `json:"failures"`
-	Verdict    string      `json:"verdict"`
+type runRecord struct {
+	QoS  int
+	Pubs []pubRecord
+	Subs []subRecord
+	// MinQoS0Pct is the share of what was published that each
+	// subscriber of a QoS 0 run must receive.
+	MinQoS0Pct int
+	// MinPublished fails a run that barely moved.
+	MinPublished    int64
+	FailOnReconnect bool
+	// Incomplete: the drain was cut off while messages still arrived.
+	Incomplete string
+	// Aborted: the run did not get to its end (setup failed, signal).
+	Aborted string
 }
 
-// judge decides a run from what the publishers and subscribers recorded.
-// minQoS0Pct is the share of what was published that each subscriber of
-// a QoS 0 run must receive.
-func judge(qos int, pubs []pubRecord, subs []subRecord, minQoS0Pct int) verdict {
-	v := verdict{SubReports: make([]subReport, len(subs))}
-	for _, p := range pubs {
-		acked := p.ackedCount()
-		v.Published += acked
-		v.Unacked += int64(len(p.Sends)) - acked
-	}
+type verdict struct {
+	Published     int64       `json:"published"`
+	Unacked       int64       `json:"sent_unacked"`
+	SubReports    []subReport `json:"sub_reports"`
+	TotalLost     int64       `json:"total_lost"`
+	TotalStranded int64       `json:"total_stranded"`
+	TotalDups     int64       `json:"total_dups"`
+	Failures      []string    `json:"failures"`
+	Verdict       string      `json:"verdict"`
+}
 
-	for i, s := range subs {
-		r := subReport{Reconnects: s.Reconnects, SessionsLost: s.SessionsLost, WrongQoS: s.WrongQoS}
-		for pubID, p := range pubs {
-			perPub := s.Seen[uint16(pubID)]
-			for seq, acked := range p.Acked {
-				if _, ok := perPub[int64(seq)]; acked && !ok {
-					r.Lost++
-				}
+func judge(run runRecord) verdict {
+	v := verdict{SubReports: make([]subReport, len(run.Subs)), Failures: []string{}}
+	fail := func(format string, args ...any) {
+		v.Failures = append(v.Failures, fmt.Sprintf(format, args...))
+	}
+	if run.Aborted != "" {
+		fail("%s", run.Aborted)
+	}
+	for _, p := range run.Pubs {
+		for seq, acked := range p.Acked {
+			switch {
+			case acked:
+				v.Published++
+			case p.Sends[seq] > 0:
+				v.Unacked++
 			}
 		}
-		for pubID, perPub := range s.Seen {
-			for seq, c := range perPub {
-				r.Received += int64(c.Fresh) + int64(c.Redelivered)
-				if int(pubID) >= len(pubs) || seq < 0 || seq >= int64(len(pubs[pubID].Sends)) || pubs[pubID].Sends[seq] == 0 {
-					r.Unknown += int64(c.Fresh) + int64(c.Redelivered)
+	}
+
+	for i, s := range run.Subs {
+		r := subReport{
+			Received:     s.Unknown,
+			Unknown:      s.Unknown,
+			Reconnects:   s.Reconnects,
+			SessionsLost: s.SessionsLost,
+			WrongQoS:     s.WrongQoS,
+		}
+		var distinct int64
+		for pubID, seen := range s.Seen {
+			for seq, c := range seen {
+				n := c.copies()
+				if n == 0 {
 					continue
 				}
-				sends := int64(pubs[pubID].Sends[seq])
+				r.Received += n
+				if pubID >= len(run.Pubs) || seq >= len(run.Pubs[pubID].Sends) || run.Pubs[pubID].Sends[seq] == 0 {
+					r.Unknown += n
+					continue
+				}
+				p := run.Pubs[pubID]
+				distinct++
+				if c.AfterProbe && p.Acked[seq] {
+					r.Stranded++
+				}
+				sends := int64(p.Sends[seq])
 				fresh, redelivered := int64(c.Fresh), int64(c.Redelivered)
-				if qos == 2 {
+				if run.QoS == 2 {
 					// A QoS 2 receiver suppresses resends itself, so a
 					// redelivered copy that was counted is one too many.
 					fresh, redelivered = fresh+redelivered, 0
+				}
+				if fresh == 0 {
+					fresh, redelivered = 1, redelivered-1
 				}
 				if fresh > sends {
 					r.Dups += fresh - sends
 					fresh = sends
 				}
-				if fresh > 1 {
-					r.PublisherResends += fresh - 1
+				// A server resends an unacknowledged message once per resume.
+				if redelivered > s.Resumes {
+					r.Dups += redelivered - s.Resumes
+					redelivered = s.Resumes
 				}
-				if fresh > 0 {
-					r.Redelivered += redelivered
-				} else if redelivered > 1 {
-					r.Redelivered += redelivered - 1
-				}
+				r.PublisherResends += fresh - 1
+				r.Redelivered += redelivered
 			}
 		}
+		for pubID, p := range run.Pubs {
+			var seen []seqCount
+			if pubID < len(s.Seen) {
+				seen = s.Seen[pubID]
+			}
+			r.Lost += outstanding(p, seen)
+		}
 		v.TotalLost += r.Lost
+		v.TotalStranded += r.Stranded
 		v.TotalDups += r.Dups
 		v.SubReports[i] = r
 
-		if r.Unknown > 0 {
-			v.Failures = append(v.Failures, fmt.Sprintf("subscriber %d got %d messages no publisher of this run sent", i, r.Unknown))
+		for _, f := range s.Faults {
+			fail("subscriber %d: %s", i, f)
 		}
-		if qos == 0 && r.Received*100 < v.Published*int64(minQoS0Pct) {
-			v.Failures = append(v.Failures, fmt.Sprintf("subscriber %d received %d, under %d%% of %d", i, r.Received, minQoS0Pct, v.Published))
+		if r.Unknown > 0 {
+			fail("subscriber %d got %d messages no publisher of this run sent", i, r.Unknown)
+		}
+		if run.QoS == 0 && distinct*100 < v.Published*int64(run.MinQoS0Pct) {
+			fail("subscriber %d received %d, under %d%% of %d", i, distinct, run.MinQoS0Pct, v.Published)
 		}
 		if r.WrongQoS > 0 {
-			v.Failures = append(v.Failures, fmt.Sprintf("subscriber %d got %d messages at another QoS than %d", i, r.WrongQoS, qos))
+			fail("subscriber %d got %d messages at another QoS than %d", i, r.WrongQoS, run.QoS)
+		}
+		if run.FailOnReconnect && r.Reconnects > 0 {
+			fail("subscriber %d reconnected %d times in a run that injects no faults", i, r.Reconnects)
 		}
 	}
 
 	if v.Published == 0 {
-		v.Failures = append(v.Failures, "nothing was published")
+		fail("nothing was published")
+	} else if v.Published < run.MinPublished {
+		fail("published %d, under the floor of %d", v.Published, run.MinPublished)
 	}
-	if qos >= 1 && v.TotalLost > 0 {
-		v.Failures = append(v.Failures, fmt.Sprintf("%d acknowledged publishes were not delivered", v.TotalLost))
+	if run.QoS >= 1 {
+		switch {
+		case run.Incomplete != "" && v.TotalLost > 0:
+			fail("incomplete: %d acknowledged publishes outstanding, %s", v.TotalLost, run.Incomplete)
+		case v.TotalLost > 0:
+			fail("%d acknowledged publishes were not delivered", v.TotalLost)
+		}
+		if v.TotalStranded > 0 {
+			fail("%d acknowledged publishes were delivered only after the subscriber reconnected", v.TotalStranded)
+		}
+	} else if run.Incomplete != "" {
+		fail("incomplete: %s", run.Incomplete)
 	}
 	if v.TotalDups > 0 {
-		v.Failures = append(v.Failures, fmt.Sprintf("%d duplicates that no reconnect or publisher resend explains", v.TotalDups))
+		fail("%d duplicates that no reconnect or publisher resend explains", v.TotalDups)
 	}
 
 	v.Verdict = "pass"
@@ -231,20 +368,4 @@ func judge(qos int, pubs []pubRecord, subs []subRecord, minQoS0Pct int) verdict 
 		v.Verdict = "fail"
 	}
 	return v
-}
-
-// delivered reports whether every subscriber has every acknowledged
-// publish.
-func delivered(pubs []pubRecord, subs []subRecord) bool {
-	for _, s := range subs {
-		for pubID, p := range pubs {
-			perPub := s.Seen[uint16(pubID)]
-			for seq, acked := range p.Acked {
-				if _, ok := perPub[int64(seq)]; acked && !ok {
-					return false
-				}
-			}
-		}
-	}
-	return true
 }
