@@ -274,7 +274,7 @@ ui:
     # (amd64 + arm64), ~53 MB, exposes port 80, pure static (no backend).
     # Pinned for reproducibility; bump as new stable tags ship.
     repository: emqx/mqttx-web
-    tag: v1.14.1@sha256:6a88bc240f8c1c1b26fe641dfb1963f5d3c9a5fc32630bb30d4de60f1091347d
+    tag: v1.14.1
     pullPolicy: IfNotPresent
   containerPort: 80
   service:
