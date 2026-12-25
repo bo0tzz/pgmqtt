@@ -32,6 +32,10 @@ import (
 const (
 	advisoryLockNamespace = "pgmqtt:broker:"
 
+	// A reconnecting listener terminates the sessions of this name that
+	// still hold its lock, so nothing else may connect under it.
+	listenerAppName = "pgmqttd-listener"
+
 	// Reconnect backoff. On a NOTIFY wait error we tear down the
 	// dedicated conn (which auto-releases the advisory lock) and try to
 	// re-acquire LISTEN + lock. First attempt fires immediately — only a
@@ -144,7 +148,7 @@ func dialAndRegister(ctx context.Context, url string, id uuid.UUID, logger *slog
 		"tcp_keepalives_idle":     strconv.Itoa(int(db.KeepaliveIdle.Seconds())),
 		"tcp_keepalives_interval": strconv.Itoa(int(db.KeepaliveInterval.Seconds())),
 		"tcp_keepalives_count":    strconv.Itoa(db.KeepaliveCount),
-		"application_name":        "pgmqttd-listener",
+		"application_name":        listenerAppName,
 	})
 	// The same schedule on our end, so that on a silent partition this
 	// broker notices it has lost its lock when Postgres drops the session,
@@ -154,6 +158,29 @@ func dialAndRegister(ctx context.Context, url string, id uuid.UUID, logger *slog
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", db.ScrubURLError(err, url))
+	}
+
+	// Linux sends no keepalive probes while data it sent is
+	// unacknowledged, and a NOTIFY on its way when the path broke is such
+	// data: the backend, and the lock with it, would then live until
+	// retransmission gives up, 15 minutes or more.
+	//
+	// Set here and not at startup: a pooler rejects a startup parameter
+	// it has not been told to ignore, and the broker could no longer
+	// connect through one that is set up for the keepalive parameters.
+	if _, err := conn.Exec(ctx,
+		`SELECT set_config('tcp_user_timeout', $1, false)`,
+		strconv.FormatInt(db.KeepaliveTimeout.Milliseconds(), 10)); err != nil {
+		logger.Warn("could not set tcp_user_timeout on the listener session", "broker", id, "err", err)
+	}
+
+	// Best effort: without it the attempt is no worse off than before.
+	if n, err := terminateStaleLockSessions(ctx, conn, id); err != nil {
+		logger.Warn("could not look for an earlier listener session holding the broker lock",
+			"broker", id, "err", err)
+	} else if n > 0 {
+		logger.Warn("terminated an earlier listener session that Postgres had not seen end",
+			"broker", id, "backends", n)
 	}
 
 	if err := acquireBrokerLock(ctx, conn, id); err != nil {
@@ -439,6 +466,41 @@ func acquireBrokerLock(ctx context.Context, conn *pgx.Conn, id uuid.UUID) error 
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 	return nil
+}
+
+// terminateStaleLockSessions ends every other listener session that holds
+// id's advisory lock or waits for it, and returns how many. The broker
+// closes its listener connection before it dials a new one, so any such
+// session is one whose end Postgres never heard of (the FIN was lost, or
+// a proxy in between kept its side open). It would keep the lock until
+// its own TCP timeouts ran out, and conn would queue behind it past
+// LockReacquireDeadline. A session cut off while it waited is ended too:
+// it would be granted the lock next.
+//
+// The sessions are found by lock key and application_name, not by a pid
+// remembered from the last connection: that would miss a session that
+// broke before its reconnect finished, and behind a pooler a remembered
+// backend may by now serve another broker. Only this broker's listener
+// ever takes this key under this name. A reaping janitor takes it on a
+// pool connection, and a peer's listener takes its own key.
+//
+// A role may terminate its own backends, so this needs no privilege. For
+// a backend of another role application_name reads as NULL and nothing
+// matches.
+func terminateStaleLockSessions(ctx context.Context, conn *pgx.Conn, id uuid.UUID) (int, error) {
+	var n int
+	err := conn.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE pg_terminate_backend(a.pid))
+		  FROM pg_locks l
+		  JOIN pg_stat_activity a ON a.pid = l.pid
+		 WHERE l.locktype = 'advisory'
+		   AND l.objsubid = 1
+		   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		   AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended($1, 0)
+		   AND a.application_name = $2
+		   AND a.pid <> pg_backend_pid()
+	`, advisoryLockNamespace+id.String(), listenerAppName).Scan(&n)
+	return n, err
 }
 
 // lockEpochWriteTimeout bounds the epoch write inside Postgres. A Go

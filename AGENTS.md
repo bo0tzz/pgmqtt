@@ -275,11 +275,26 @@ exit at the deadline instead.
 
 The price is latency. The janitor checks every 5 s, so a broker that
 really did die is reaped about 30–35 s after Postgres releases its
-lock (at once, for a killed process). Only then are its clients' wills
-fired and its sessions' ownership cleared. Anything that waits for a
-will after killing a broker (SIGKILL, a lost node) has to allow for
-that. A broker that shuts down normally is different: it publishes the
-wills of the clients it disconnects itself, as it closes them.
+lock (at once, for a killed process; within about 25 s for a lost
+node, when the broker connects to Postgres directly). Only then are its
+clients' wills fired and its sessions' ownership cleared. Anything that
+waits for a will after killing a broker (SIGKILL, a lost node) has to
+allow for that. A broker that shuts down normally is different: it
+publishes the wills of the clients it disconnects itself, as it closes
+them.
+
+The 25 s for a lost node is `tcp_user_timeout` on the listener session:
+Postgres gives up on the connection when what it sent has gone
+unacknowledged that long. Through a proxy or pooler it is the proxy
+that Postgres talks to, and the lock is held until the proxy drops the
+session.
+
+A listener that reconnects ends its broker's earlier listener sessions
+before it asks for the lock (`terminateStaleLockSessions`). Postgres
+may not have heard that the old connection died, and the new session
+would wait behind the old one's lock until the deadline. It finds them
+by lock key and `application_name`, so nothing else may connect as
+`pgmqttd-listener`.
 
 The other side of the contract is just as fixed: neither 20 s nor the
 margin is configurable, so a Postgres outage longer than 20 s makes

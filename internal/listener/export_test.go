@@ -1,6 +1,13 @@
 package listener
 
-import "time"
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
 
 // Test-only hooks bridging unexported package state to the external
 // listener_test package. Production callers never see these.
@@ -36,3 +43,11 @@ func SetReconnectDeadlineForTest(d time.Duration) (restore func()) {
 	reconnectDeadline = d
 	return func() { reconnectDeadline = prev }
 }
+
+// DialAndRegisterForTest opens a listener session for id the way Start
+// and reconnect do.
+func DialAndRegisterForTest(ctx context.Context, url string, id uuid.UUID, logger *slog.Logger) (*pgx.Conn, error) {
+	return dialAndRegister(ctx, url, id, logger)
+}
+
+const ListenerAppNameForTest = listenerAppName

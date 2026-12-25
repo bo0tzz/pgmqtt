@@ -99,6 +99,8 @@ const (
 	KeepaliveIdle     = 10 * time.Second
 	KeepaliveInterval = 5 * time.Second
 	KeepaliveCount    = 3
+
+	KeepaliveTimeout = KeepaliveIdle + KeepaliveCount*KeepaliveInterval
 )
 
 // KeepaliveDialer dials with the keepalive schedule above. The whole
