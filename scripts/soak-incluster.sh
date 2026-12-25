@@ -6,8 +6,16 @@
 # backpressure; the soak then sees socket EOF and reports spurious loss).
 #
 # Inside-cluster ⇒ direct ClusterIP, no userland forwarder, no localhost
-# hops. The Pod streams its JSON output to stdout; we tail the logs and
-# parse them on success.
+# hops.
+#
+# cmd/soak decides whether the run passed. This script launches the Pod
+# and hands over to scripts/soak-harvest.sh, which waits for it and fails
+# unless the container exited 0 and its JSON summary says
+# "verdict": "pass". Neither script judges the counts.
+#
+# The Pod runs cmd/soak with -fail-on-reconnect: nothing here injects a
+# fault, so a subscriber that loses its connection is a finding. Pass
+# --allow-reconnects when you break things on purpose during the run.
 #
 # Usage:
 #   scripts/soak-incluster.sh \
@@ -20,7 +28,14 @@
 #   # With auth:
 #   scripts/soak-incluster.sh ... --user soak --pass s3kret
 #
-# Required tooling: docker, kind, kubectl, go.
+#   # JSON summary to a path of your choosing (default
+#   # /tmp/soak-incluster-<timestamp>.json; the Pod's log goes next to it):
+#   scripts/soak-incluster.sh ... --out /tmp/run-1/soak.json
+#
+#   # Leave the Pod running and collect the result later:
+#   scripts/soak-incluster.sh ... --detach
+#
+# Required tooling: docker, kind, kubectl, go, python3.
 
 set -euo pipefail
 
@@ -39,11 +54,13 @@ USER_FLAG=""
 PASS_FLAG=""
 TOPIC="soak/incluster"
 DETACH=0
+ALLOW_RECONNECTS=0
+OUT=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help)
-            sed -n '2,25p' "$0"; exit 0 ;;
+            sed -n '2,38p' "$0"; exit 0 ;;
         --cluster)   CLUSTER="$2"; shift 2 ;;
         --namespace) NS="$2"; shift 2 ;;
         --duration)  DURATION="$2"; shift 2 ;;
@@ -56,6 +73,8 @@ while [ $# -gt 0 ]; do
         --pass)      PASS_FLAG="$2"; shift 2 ;;
         --topic)     TOPIC="$2"; shift 2 ;;
         --detach)    DETACH=1; shift ;;
+        --allow-reconnects) ALLOW_RECONNECTS=1; shift ;;
+        --out)       OUT="$2"; shift 2 ;;
         *) echo "soak-incluster: unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -63,12 +82,13 @@ done
 if [ -z "$CLUSTER" ] || [ -z "$NS" ]; then
     echo "usage: $0 --cluster <kind-name> --namespace <ns> [--duration 30s] [--rate 1000]" >&2
     echo "        [--pubs 3] [--subs 3] [--inflight 25] [--qos 0|1|2]" >&2
-    echo "        [--user U --pass P] [--topic prefix]" >&2
+    echo "        [--user U --pass P] [--topic prefix] [--out file.json]" >&2
+    echo "        [--allow-reconnects] [--detach]" >&2
     exit 2
 fi
 
 # Sanity-check tools up front so we fail fast with a clear message.
-for bin in docker kind kubectl go; do
+for bin in docker kind kubectl go python3; do
     if ! command -v "$bin" >/dev/null 2>&1; then
         echo "soak-incluster: required tool '$bin' not found in PATH" >&2
         exit 127
@@ -89,7 +109,18 @@ SHA="$(date +%Y%m%d%H%M%S)-$$"
 IMAGE="pgmqtt-soak:$SHA"
 POD="pgmqtt-soak-$SHA"
 TS="$(date +%Y%m%d-%H%M%S)"
-OUT="/tmp/soak-incluster-${TS}.json"
+[ -n "$OUT" ] || OUT="/tmp/soak-incluster-${TS}.json"
+
+# Longest the Pod can take: the run, cmd/soak's drain cap (5m) and slack.
+WAIT_SECS=$(python3 - "$DURATION" <<'PY'
+import re, sys
+parts = re.findall(r"(\d+(?:\.\d+)?)(h|ms|m|s)", sys.argv[1])
+if not parts or "".join(n + u for n, u in parts) != sys.argv[1]:
+    sys.exit(f"soak-incluster: bad --duration {sys.argv[1]!r}")
+secs = sum(float(n) * {"h": 3600, "m": 60, "s": 1, "ms": 0.001}[u] for n, u in parts)
+print(int(secs) + 600)
+PY
+)
 
 # Build a self-contained scratch dir so we don't pollute the repo with the
 # soak binary or the throwaway Dockerfile.
@@ -100,8 +131,8 @@ cleanup() {
     # In --detach mode the Pod must outlive this script. Skip the Pod
     # delete so a host hiccup (sleep, network blip, terminal close)
     # doesn't take the soak Pod down with the launcher script. Operator
-    # runs `scripts/soak-harvest.sh` later to collect logs + verdict
-    # and then explicitly removes the Pod.
+    # runs `scripts/soak-harvest.sh` later to collect logs + verdict;
+    # that script removes the Pod.
     if [ "$DETACH" = "0" ] && kubectl --context "$KCTX" -n "$NS" get pod "$POD" >/dev/null 2>&1; then
         kubectl --context "$KCTX" -n "$NS" delete pod "$POD" \
             --grace-period=0 --force >/dev/null 2>&1 || true
@@ -141,6 +172,9 @@ SOAK_ARGS=(
     "-qos" "$QOS"
     "-topic" "$TOPIC"
 )
+if [ "$ALLOW_RECONNECTS" = "0" ]; then
+    SOAK_ARGS+=("-fail-on-reconnect")
+fi
 
 # kubectl run requires `--` before flags that look like its own. Build the
 # full command via JSON-overrides so we don't have to fight kubectl's parser.
@@ -212,95 +246,7 @@ if [ "$DETACH" = "1" ]; then
     exit 0
 fi
 
-echo "==> [5/5] follow Pod logs → $OUT"
-# Stream logs to both the JSON file and stdout. cmd/soak prints periodic
-# progress lines and ends with a single JSON line — we keep all of it in
-# the artifact and grep the last JSON object out for the verdict.
-LOG_RAW="${OUT%.json}.log"
-kubectl --context "$KCTX" -n "$NS" logs -f "$POD" | tee "$LOG_RAW"
-
-# Extract the JSON summary (cmd/soak pretty-prints; spans multiple lines
-# and is the only `{...}` block in the output). Grab from the first `{`
-# at column 0 to the matching `}` at column 0.
-python3 - "$LOG_RAW" "$OUT" <<'PY'
-import json, sys, re
-src, dst = sys.argv[1], sys.argv[2]
-with open(src) as f:
-    text = f.read()
-# Find each top-level "{...}" block (open-brace at column 0 to matching
-# close-brace at column 0). cmd/soak emits exactly one such block.
-blocks = re.findall(r"(?ms)^\{.*?^\}", text)
-if not blocks:
-    sys.exit(2)
-# Validate the last block parses as JSON; if not, fall through with empty.
-try:
-    obj = json.loads(blocks[-1])
-except json.JSONDecodeError:
-    sys.exit(3)
-with open(dst, "w") as f:
-    json.dump(obj, f, indent=2)
-    f.write("\n")
-PY
-JSON_RC=$?
-if [ "$JSON_RC" -ne 0 ] || [ ! -s "$OUT" ]; then
-    echo "soak-incluster: no JSON summary found in pod logs (run failed?)" >&2
-    kubectl --context "$KCTX" -n "$NS" describe pod "$POD" >&2 || true
-    exit 1
-fi
-
-echo
-echo "==> JSON summary saved to: $OUT"
-cat "$OUT"
-
-# Inspect verdict: non-zero loss/dups for QoS≥1 is failure. cmd/soak's JSON
-# uses total_lost / total_dups for the aggregate; fall back to lost/dups in
-# case the schema changes back in a future refactor.
-LOST=$(python3 -c '
-import json, sys
-o = json.load(open(sys.argv[1]))
-print(o.get("total_lost", o.get("lost", 0)))
-' "$OUT")
-DUPS=$(python3 -c '
-import json, sys
-o = json.load(open(sys.argv[1]))
-print(o.get("total_dups", o.get("dups", 0)))
-' "$OUT")
-PUBLISHED=$(python3 -c '
-import json, sys
-print(json.load(open(sys.argv[1])).get("published", 0))
-' "$OUT")
-RECEIVED=$(python3 -c '
-import json, sys
-o = json.load(open(sys.argv[1]))
-reps = o.get("sub_reports") or []
-print(sum(r.get("received", 0) for r in reps))
-' "$OUT")
-
-echo
-echo "==> verdict: published=$PUBLISHED received=$RECEIVED lost=$LOST dups=$DUPS qos=$QOS"
-
-if [ "$QOS" != "0" ]; then
-    if [ "$LOST" != "0" ] || [ "$DUPS" != "0" ]; then
-        echo "soak-incluster: FAIL — lost=$LOST dups=$DUPS at qos=$QOS" >&2
-        exit 1
-    fi
-fi
-if [ "$PUBLISHED" = "0" ] || [ "$RECEIVED" = "0" ]; then
-    echo "soak-incluster: FAIL — published=$PUBLISHED received=$RECEIVED (no traffic flowed)" >&2
-    exit 1
-fi
-# QoS-0 is at-most-once so the cmd/soak per-message-loss gate above
-# doesn't fire for it. In a sane in-cluster setup we still expect near-
-# total delivery though, and a regression of the May 2026 deliveries-
-# accumulate wedge manifests as ~100% loss past the first ~10k messages
-# per subscriber. Gate on aggregate delivery rate to catch that
-# specifically. 95% threshold gives some slack to genuine at-most-once
-# noise without letting a wedge pass.
-EXPECTED=$((PUBLISHED * SUBS))
-MIN=$((EXPECTED * 95 / 100))
-if [ "$RECEIVED" -lt "$MIN" ]; then
-    echo "soak-incluster: FAIL — received=$RECEIVED below 95%% of expected=$EXPECTED at qos=$QOS (published=$PUBLISHED × subs=$SUBS)" >&2
-    exit 1
-fi
-
-echo "soak-incluster: OK — published=$PUBLISHED received=$RECEIVED lost=$LOST dups=$DUPS at qos=$QOS"
+echo "==> [5/5] wait for the Pod and read its verdict → $OUT"
+bash "$ROOT/scripts/soak-harvest.sh" \
+    --cluster "$CLUSTER" --namespace "$NS" --pod "$POD" \
+    --out "$OUT" --wait-timeout "${WAIT_SECS}s" --poll 2 --follow

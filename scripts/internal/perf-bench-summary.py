@@ -231,6 +231,9 @@ def main():
             print(f"- pubs/subs/qos: `{soak.get('pubs')}/{soak.get('subs')}/{soak.get('qos')}`")
             print(f"- published: **{pub}**")
             print(f"- received: **{recv}** ({pct}% of expected {pub * len(soak.get('sub_reports') or [1])})")
+            print(f"- verdict: **{soak.get('verdict', 'missing')}**")
+            for failure in soak.get("failures") or []:
+                print(f"  - {failure}")
             print(f"- lost / dups: `{soak.get('total_lost', 0)} / {soak.get('total_dups', 0)}`")
             print()
         except (json.JSONDecodeError, KeyError) as e:

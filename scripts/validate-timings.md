@@ -154,6 +154,12 @@ yet, so there is no CI figure.
 | `soak smoke (qos0)`      | ~135s  | `scripts/soak-incluster.sh`: 120s × 100 msg/s × QoS 0, 1 pub / 3 subs |
 | `tier3 cluster teardown` | a few s | kind delete cluster                            |
 
+The soak timings were measured when a passing run still waited 10 s
+for quiescence after the last publish. A QoS 1 run now ends 2 s after
+every acknowledged publish is delivered, so `soak smoke (qos1)` should
+come in under that figure. What fails a soak is in AGENTS.md ("What
+fails a soak").
+
 Everything that talks to the cluster runs as a Pod inside it. The older
 port-forward path (`scripts/paho-multi-broker.sh`) died after about ten
 connections and is not used by anything. The cluster is whatever node
@@ -170,6 +176,9 @@ cluster. `--keep-cluster` leaves the cluster up instead.
 - Sustained-load behaviour over kind networking. The packet-cap=1
   regression that escaped to a tagged release would have surfaced as
   zero-or-near-zero throughput under the soak smoke.
+- Delivery under load, per message: an acknowledged publish that one
+  subscriber never gets, a duplicate fan-out across brokers, a broker
+  that drops a healthy subscriber's connection.
 - Helm-rendered templates applied to a real apiserver: schema
   validation, security context, the chart's own test hook.
 - The operator end to end, by `helm test`: a User CR is reconciled into
