@@ -3,7 +3,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"os"
 	"regexp"
@@ -160,13 +159,14 @@ type Config struct {
 }
 
 func FromEnv() (*Config, error) {
-	receiveMaximum := getenvInt("PGMQTT_RECEIVE_MAXIMUM", 100)
-	maxFilterLevels, err := getenvIntStrict("PGMQTT_MAX_FILTER_LEVELS", 128)
+	var ints intReader
+	receiveMaximum := ints.get("PGMQTT_RECEIVE_MAXIMUM", 100)
+	maxFilterLevels, err := getenvInt("PGMQTT_MAX_FILTER_LEVELS", 128)
 	if err != nil {
 		return nil, err
 	}
 	if maxFilterLevels < 0 {
-		return nil, fmt.Errorf("PGMQTT_MAX_FILTER_LEVELS must be >= 0 (0 = no cap), got %d", maxFilterLevels)
+		return nil, fmt.Errorf("PGMQTT_MAX_FILTER_LEVELS must be >= 0, got %d (use 0 to disable)", maxFilterLevels)
 	}
 	allowAnonymous, err := getenvBool("PGMQTT_ALLOW_ANONYMOUS")
 	if err != nil {
@@ -193,11 +193,11 @@ func FromEnv() (*Config, error) {
 		PodName:      os.Getenv("POD_NAME"),
 		PodNamespace: os.Getenv("POD_NAMESPACE"),
 		ServiceHost:    os.Getenv("PGMQTT_SERVICE_HOST"),
-		ServicePort:    getenvInt("PGMQTT_SERVICE_PORT", 1883),
-		WSPort:         getenvInt("PGMQTT_SERVICE_WS_PORT", 8083),
+		ServicePort:    ints.get("PGMQTT_SERVICE_PORT", 1883),
+		WSPort:         ints.get("PGMQTT_SERVICE_WS_PORT", 8083),
 		TLSHost:        os.Getenv("PGMQTT_TLS_HOST"),
-		TLSPort:        getenvInt("PGMQTT_TLS_PORT", 8883),
-		WSSPort:        getenvInt("PGMQTT_WSS_PORT", 0),
+		TLSPort:        ints.get("PGMQTT_TLS_PORT", 8883),
+		WSSPort:        ints.get("PGMQTT_WSS_PORT", 0),
 		AllowAnonymous: allowAnonymous,
 
 		LeaderElectionID: getenvDefaultEmpty("PGMQTT_LEADER_ELECTION_ID", DefaultLeaderElectionID),
@@ -205,20 +205,23 @@ func FromEnv() (*Config, error) {
 
 		V5ReceiveMaximum:             uint16(receiveMaximum),
 		V5KeepaliveMax:               keepaliveMax,
-		BcryptCost:                   getenvInt("PGMQTT_BCRYPT_COST", 10),
-		MaxQueuedDeliveriesPerClient: getenvInt("PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT", 10000),
-		MaxConnections:               getenvInt("PGMQTT_MAX_CONNECTIONS", 5000),
-		MaxInboundMsgsPerSec:         getenvInt("PGMQTT_MAX_INBOUND_MSGS_PER_SEC", 1000),
-		MaxConnectsPerIPPerSec:     getenvInt("PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC", 5),
-		MaxAuthFailuresPerIPPerMin: getenvInt("PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN", 30),
-		MaxPacketSize:                getenvInt("PGMQTT_MAX_PACKET_SIZE", 16*1024*1024),
+		BcryptCost:                   ints.get("PGMQTT_BCRYPT_COST", 10),
+		MaxQueuedDeliveriesPerClient: ints.get("PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT", 10000),
+		MaxConnections:               ints.get("PGMQTT_MAX_CONNECTIONS", 5000),
+		MaxInboundMsgsPerSec:         ints.get("PGMQTT_MAX_INBOUND_MSGS_PER_SEC", 1000),
+		MaxConnectsPerIPPerSec:     ints.get("PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC", 5),
+		MaxAuthFailuresPerIPPerMin: ints.get("PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN", 30),
+		MaxPacketSize:                ints.get("PGMQTT_MAX_PACKET_SIZE", 16*1024*1024),
 		MaxFilterLevels:              maxFilterLevels,
 		MetricsAddr:                  getenv("PGMQTT_METRICS_ADDR", ":9090"),
 		PGStatementTimeout:           pgStatementTimeout,
 		LogFormat:                    getenvDefaultEmpty("PGMQTT_LOG_FORMAT", "text"),
 		WSAllowedOrigins:             splitTrimmed(os.Getenv("PGMQTT_WS_ALLOWED_ORIGINS"), ","),
 		JanitorInterval:              janitorInterval,
-		SlowStageLogMs:               getenvInt("PGMQTT_SLOW_STAGE_LOG_MS", 0),
+		SlowStageLogMs:               ints.get("PGMQTT_SLOW_STAGE_LOG_MS", 0),
+	}
+	if ints.err != nil {
+		return nil, ints.err
 	}
 	if c.DatabaseURL == "" {
 		return nil, errors.New("PGMQTT_DATABASE_URL is required")
@@ -236,9 +239,6 @@ func FromEnv() (*Config, error) {
 	if c.BcryptCost < 4 || c.BcryptCost > 31 {
 		return nil, fmt.Errorf("PGMQTT_BCRYPT_COST must be between 4 and 31")
 	}
-	if c.PGStatementTimeout < 0 {
-		return nil, fmt.Errorf("PGMQTT_PG_STATEMENT_TIMEOUT_MS must be >= 0")
-	}
 	// mqtt_publish takes the cap as a Postgres int; a larger value would
 	// fail every PUBLISH.
 	if c.MaxQueuedDeliveriesPerClient > math.MaxInt32 {
@@ -246,13 +246,22 @@ func FromEnv() (*Config, error) {
 			c.MaxQueuedDeliveriesPerClient, math.MaxInt32)
 	}
 	if c.MaxPacketSize < 0 || c.MaxPacketSize > 268435455 {
-		return nil, fmt.Errorf("PGMQTT_MAX_PACKET_SIZE must be in [0, 268435455]")
+		return nil, fmt.Errorf("PGMQTT_MAX_PACKET_SIZE must be in [0, 268435455], got %d (use 0 to disable)", c.MaxPacketSize)
 	}
-	if c.MaxConnectsPerIPPerSec < 0 {
-		return nil, fmt.Errorf("PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC must be >= 0")
-	}
-	if c.MaxAuthFailuresPerIPPerMin < 0 {
-		return nil, fmt.Errorf("PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN must be >= 0")
+	for _, l := range []struct {
+		key string
+		val int
+	}{
+		{"PGMQTT_MAX_CONNECTIONS", c.MaxConnections},
+		{"PGMQTT_MAX_INBOUND_MSGS_PER_SEC", c.MaxInboundMsgsPerSec},
+		{"PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT", c.MaxQueuedDeliveriesPerClient},
+		{"PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC", c.MaxConnectsPerIPPerSec},
+		{"PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN", c.MaxAuthFailuresPerIPPerMin},
+		{"PGMQTT_SLOW_STAGE_LOG_MS", c.SlowStageLogMs},
+	} {
+		if l.val < 0 {
+			return nil, fmt.Errorf("%s must be >= 0, got %d (use 0 to disable)", l.key, l.val)
+		}
 	}
 	switch c.LogFormat {
 	case "text", "json":
@@ -351,19 +360,28 @@ func getenvBool(key string) (bool, error) {
 	}
 }
 
-// getenvDuration reads an integer count of unit. It refuses a count over
+// getenvDuration reads an integer count of unit. It refuses a negative
+// count, which could wrap to a positive time.Duration, and a count over
 // max, which must be small enough that max*unit fits a time.Duration.
 func getenvDuration(key string, def, max int, unit time.Duration) (time.Duration, error) {
-	n := getenvInt(key, def)
+	n, err := getenvInt(key, def)
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("%s must be >= 0, got %d", key, n)
+	}
 	if n > max {
 		return 0, fmt.Errorf("%s is too large: got %d, the most is %d", key, n, max)
 	}
 	return time.Duration(n) * unit, nil
 }
 
-// getenvIntStrict is getenvInt for settings where running on the default
-// after a typo would be worse than not starting.
-func getenvIntStrict(key string, def int) (int, error) {
+// getenvInt returns def for a variable that is unset or empty, and an
+// error for one that is set to anything strconv.Atoi does not take. Running
+// on the default after a typo, or after Helm printed a large number as
+// "1.6777216e+07", would leave a limit quietly at a value nobody chose.
+func getenvInt(key string, def int) (int, error) {
 	v := os.Getenv(key)
 	if v == "" {
 		return def, nil
@@ -375,21 +393,14 @@ func getenvIntStrict(key string, def int) (int, error) {
 	return n, nil
 }
 
-func getenvInt(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
-		// strconv.Atoi is strict: "1.6777216e+07" → error, "16777216" → ok.
-		// fmt.Sscanf("%d") was previously used here but it accepts a leading
-		// integer prefix and silently discards the rest, which let
-		// helm-rendered scientific-notation values like "1.6777216e+07" be
-		// silently truncated to 1. This bit production: a broker pod ran
-		// with MaxPacketSize=1 (one byte) and rejected every PUBLISH as
-		// "packet too large".
-		n, err := strconv.Atoi(v)
-		if err == nil {
-			return n
-		}
-		slog.Warn("config: failed to parse env var as int — using default",
-			"key", key, "value", v, "default", def, "err", err)
+// intReader lets FromEnv read its integers inside one struct literal; err
+// is the first variable that did not parse.
+type intReader struct{ err error }
+
+func (r *intReader) get(key string, def int) int {
+	n, err := getenvInt(key, def)
+	if err != nil && r.err == nil {
+		r.err = err
 	}
-	return def
+	return n
 }

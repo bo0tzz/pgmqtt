@@ -30,7 +30,8 @@ deliberate: a Postgres restart frees every broker's lock for a few
 seconds, and that must not look like every broker dying. The other side
 of it: a broker that cannot take its own lock back within 20 s exits,
 so a Postgres outage longer than that restarts every broker Pod.
-Neither figure is configurable.
+Neither figure is configurable. A broker that starts while Postgres is
+away does not wait for it: it exits, and Kubernetes restarts it.
 
 A client that sends DISCONNECT discards its will (a v5 client can ask
 for it to be published instead, with reason code 0x04), and a v5 client may
@@ -174,6 +175,10 @@ Most knobs have sensible defaults. The ones you may want to set:
 | `PGMQTT_LEADER_ELECTION_ID` | `pgmqtt-operator` | Lease the operator's Pods elect a leader on; the chart sets one per release |
 | `PGMQTT_TLS_HOST` | (unset) | TLS endpoint to advertise in generated Secrets (`tls-host`, `mqtts-uri`, `wss-uri`) |
 | `PGMQTT_TLS_PORT` / `PGMQTT_WSS_PORT` | `8883` / `0` | Ports for those keys; a WSS port of 0 leaves `wss-uri` out |
+
+A numeric setting that is not an integer in its range stops the broker
+at startup, and the error names the variable. An empty value counts as
+unset. A limit is turned off with 0; a negative value is refused.
 
 The full list is in `internal/config/config.go`; chart values are
 documented inline in `deploy/helm/pgmqtt/values.yaml`.

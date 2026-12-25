@@ -1,8 +1,8 @@
 package config
 
 import (
-	"bytes"
-	"log/slog"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -185,30 +185,151 @@ func TestFromEnvLogFormat(t *testing.T) {
 	})
 }
 
-// TestGetenvIntWarnsOnBadValue asserts a malformed integer env var falls
-// back to the default AND emits a Warn log line naming the key + value,
-// so the operator can spot the typo instead of silently getting defaults.
-func TestGetenvIntWarnsOnBadValue(t *testing.T) {
-	var buf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	defer slog.SetDefault(prev)
+var integerVariables = []string{
+	"PGMQTT_RECEIVE_MAXIMUM",
+	"PGMQTT_KEEPALIVE_MAX_SEC",
+	"PGMQTT_BCRYPT_COST",
+	"PGMQTT_SERVICE_PORT",
+	"PGMQTT_SERVICE_WS_PORT",
+	"PGMQTT_TLS_PORT",
+	"PGMQTT_WSS_PORT",
+	"PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT",
+	"PGMQTT_MAX_CONNECTIONS",
+	"PGMQTT_MAX_INBOUND_MSGS_PER_SEC",
+	"PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC",
+	"PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN",
+	"PGMQTT_MAX_PACKET_SIZE",
+	"PGMQTT_MAX_FILTER_LEVELS",
+	"PGMQTT_PG_STATEMENT_TIMEOUT_MS",
+	"PGMQTT_JANITOR_INTERVAL_MS",
+	"PGMQTT_SLOW_STAGE_LOG_MS",
+}
 
+// A value that does not parse used to be logged and replaced by the
+// default, so a limit could sit at a value nobody chose. The second value
+// is how Helm prints 16777216 when a template does not force an integer.
+func TestIntegerVariablesRejectUnparsable(t *testing.T) {
+	for _, key := range integerVariables {
+		for _, value := range []string{"abc", "1.6777216e+07", "10 ", "0x10", "99999999999999999999"} {
+			t.Run(key+"="+value, func(t *testing.T) {
+				t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+				t.Setenv(key, value)
+				_, err := FromEnv()
+				if err == nil {
+					t.Fatal("accepted")
+				}
+				for _, part := range []string{key, strconv.Quote(value)} {
+					if !strings.Contains(err.Error(), part) {
+						t.Errorf("error %q does not mention %s", err, part)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestIntegerVariablesEmptyIsUnset(t *testing.T) {
 	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
-	t.Setenv("PGMQTT_MAX_CONNECTIONS", "foobar")
+	want, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	for _, key := range integerVariables {
+		t.Setenv(key, "")
+	}
+	got, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv with every integer variable empty: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("empty variables changed the config:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+var limitsThatZeroDisables = []string{
+	"PGMQTT_MAX_CONNECTIONS",
+	"PGMQTT_MAX_INBOUND_MSGS_PER_SEC",
+	"PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT",
+	"PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC",
+	"PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN",
+	"PGMQTT_MAX_PACKET_SIZE",
+	"PGMQTT_MAX_FILTER_LEVELS",
+	"PGMQTT_SLOW_STAGE_LOG_MS",
+}
+
+// Three of these used to read a negative as "off", so there were two ways
+// to disable a limit and a typo of a minus sign removed it.
+func TestNegativeLimitsAreRejected(t *testing.T) {
+	for _, key := range limitsThatZeroDisables {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+			t.Setenv(key, "-1")
+			_, err := FromEnv()
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			for _, part := range []string{key, "-1", "use 0 to disable"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error %q does not mention %q", err, part)
+				}
+			}
+		})
+	}
+}
+
+func TestZeroDisablesLimits(t *testing.T) {
+	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+	for _, key := range limitsThatZeroDisables {
+		t.Setenv(key, "0")
+	}
 	c, err := FromEnv()
 	if err != nil {
 		t.Fatalf("FromEnv: %v", err)
 	}
-	if c.MaxConnections != 5000 {
-		t.Errorf("MaxConnections: got %d want default 5000", c.MaxConnections)
+	if c.MaxConnections != 0 || c.MaxInboundMsgsPerSec != 0 || c.MaxQueuedDeliveriesPerClient != 0 ||
+		c.MaxConnectsPerIPPerSec != 0 || c.MaxAuthFailuresPerIPPerMin != 0 || c.MaxPacketSize != 0 ||
+		c.MaxFilterLevels != 0 || c.SlowStageLogMs != 0 {
+		t.Errorf("a limit set to 0 is not 0: %+v", c)
 	}
-	logged := buf.String()
-	if !strings.Contains(logged, "PGMQTT_MAX_CONNECTIONS") {
-		t.Errorf("expected key in log; got: %q", logged)
+}
+
+// A negative interval used to become the default of 1 s without a word.
+func TestJanitorInterval(t *testing.T) {
+	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+	t.Setenv("PGMQTT_JANITOR_INTERVAL_MS", "-5")
+	if _, err := FromEnv(); err == nil ||
+		!strings.Contains(err.Error(), "PGMQTT_JANITOR_INTERVAL_MS") || !strings.Contains(err.Error(), "-5") {
+		t.Errorf("PGMQTT_JANITOR_INTERVAL_MS=-5: got %v", err)
 	}
-	if !strings.Contains(logged, "foobar") {
-		t.Errorf("expected offending value in log; got: %q", logged)
+	t.Setenv("PGMQTT_JANITOR_INTERVAL_MS", "0")
+	if c, err := FromEnv(); err != nil || c.JanitorInterval != 0 {
+		t.Errorf("PGMQTT_JANITOR_INTERVAL_MS=0: got %v, %v", c, err)
+	}
+}
+
+func TestIntegerVariablesRejectOutOfRange(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"PGMQTT_RECEIVE_MAXIMUM", "0"},
+		{"PGMQTT_RECEIVE_MAXIMUM", "-1"},
+		{"PGMQTT_KEEPALIVE_MAX_SEC", "-1"},
+		{"PGMQTT_BCRYPT_COST", "-1"},
+		{"PGMQTT_SERVICE_PORT", "-1"},
+		{"PGMQTT_SERVICE_WS_PORT", "65536"},
+		{"PGMQTT_TLS_PORT", "65536"},
+		{"PGMQTT_WSS_PORT", "-1"},
+		{"PGMQTT_MAX_PACKET_SIZE", "268435456"},
+		// The smallest int64 times a millisecond wraps to 0.
+		{"PGMQTT_JANITOR_INTERVAL_MS", "-9223372036854775808"},
+		{"PGMQTT_PG_STATEMENT_TIMEOUT_MS", "-9223372036854775808"},
+		{"PGMQTT_KEEPALIVE_MAX_SEC", "-9223372036854775808"},
+	} {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+			t.Setenv(tc.key, tc.value)
+			if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("got %v", err)
+			}
+		})
 	}
 }
 
