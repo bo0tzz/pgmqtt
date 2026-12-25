@@ -101,13 +101,14 @@ if [ -z "$PAHO_IMAGE" ]; then
 
     echo "==> [1/4] build paho-runner image $PAHO_IMAGE"
     cp scripts/paho-conformance.py "$WORK/paho-conformance.py"
+    cp scripts/fetch-paho.sh "$WORK/fetch-paho.sh"
     cat >"$WORK/Dockerfile" <<'EOF'
 FROM python:3.13-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
-RUN git clone --depth=1 https://github.com/eclipse-paho/paho.mqtt.testing.git /paho-testing
-RUN pip install --no-cache-dir paho-mqtt
+COPY fetch-paho.sh /fetch-paho.sh
+RUN /fetch-paho.sh /paho-testing
 COPY paho-conformance.py /paho-conformance.py
 WORKDIR /
 ENTRYPOINT ["python3", "/paho-conformance.py", "--paho", "/paho-testing"]

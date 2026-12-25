@@ -5,5 +5,16 @@
   ],
   "postUpdateOptions": [
     "gomodTidy"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^scripts/fetch-paho\\.sh$/"],
+      "matchStrings": ["PAHO_TESTING_COMMIT=(?<currentDigest>[a-f0-9]{40})"],
+      "currentValueTemplate": "master",
+      "depNameTemplate": "paho.mqtt.testing",
+      "packageNameTemplate": "https://github.com/eclipse-paho/paho.mqtt.testing",
+      "datasourceTemplate": "git-refs"
+    }
   ]
 }

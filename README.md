@@ -245,7 +245,8 @@ make validate TIER=tier3 PAHO=...   # adds a kind cluster: multi-broker Paho, he
 ```
 
 `PAHO` is a checkout of
-[paho.mqtt.testing](https://github.com/eclipse/paho.mqtt.testing).
+[paho.mqtt.testing](https://github.com/eclipse-paho/paho.mqtt.testing);
+`scripts/fetch-paho.sh <dir>` fetches the commit CI runs.
 Every tier needs Docker and fails without it. Timings and what each
 tier catches are in
 [`scripts/validate-timings.md`](scripts/validate-timings.md).
