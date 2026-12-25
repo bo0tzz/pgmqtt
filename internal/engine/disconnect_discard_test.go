@@ -358,8 +358,13 @@ func TestLostSessionEndKeepsDisconnect(t *testing.T) {
 				if _, err := mh.Pool.Exec(ctx, `INSERT INTO sessions SELECT * FROM sessions_before_end`); err != nil {
 					t.Fatalf("restore row: %v", err)
 				}
+				// Recent, so that the broker's own sweep leaves the row to the CONNECT.
+				lastSeen := "now()"
+				if !reconnect {
+					lastSeen = "now() - interval '1 hour'"
+				}
 				if _, err := mh.Pool.Exec(ctx,
-					`UPDATE sessions SET last_seen = now() - interval '1 hour' WHERE client_id='leaver'`); err != nil {
+					`UPDATE sessions SET last_seen = `+lastSeen+` WHERE client_id='leaver'`); err != nil {
 					t.Fatalf("backdate: %v", err)
 				}
 				if s := snapshotSession(t, mh, "leaver"); s.brokerID == nil || s.willTopic == nil {
