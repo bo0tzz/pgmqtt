@@ -150,7 +150,8 @@ func (e *Engine) Deliver(ctx context.Context, messageID int64) error {
 // connection would then be sent nothing at all.
 //
 // Not stale: a row with no generation, which was queued before the column
-// existed or by a broker of the previous version, and a row whose client
+// existed or by a retained replay of a broker of the previous version,
+// and a row whose client
 // has no sessions row. The second must still reach the statements that
 // are fenced on the session token, which is what closes a connection
 // whose row is gone.

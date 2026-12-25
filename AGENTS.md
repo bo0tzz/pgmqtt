@@ -317,7 +317,8 @@ such rows behind (measured 2026-12-24).
 What prevents it is `sessions.generation`. A publish copies it into
 `deliveries.session_generation`, and the sender takes a delivery only if
 that equals the row's generation now (or is NULL: rows from before the
-column, and what a broker of the previous version queues). The rules:
+column, and the retained replays of a broker of the previous version).
+The rules:
 
 - Whatever deletes a session's subscriptions and keeps its row gives the
   row a new generation in the same transaction, first. In the engine

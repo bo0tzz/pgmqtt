@@ -138,13 +138,26 @@ func TestStaleDeliveryDoesNotCountAgainstTheQueueCap(t *testing.T) {
 	})
 	defer fresh.Close()
 	fresh.Subscribe(t, "gencap/#", 1)
+
+	// The sender deletes stale rows before it sends anything, so a message
+	// received says that cleanup is over.
+	pub := mh.Pods[0].Connect(t, id+"-pub")
+	defer pub.Close()
+	pub.Publish(t, "gencap/probe", []byte("probe"), 1, false)
+	if pk := nextPublish(fresh, 5*time.Second); pk == nil || pk.TopicName != "gencap/probe" {
+		t.Fatalf("setup: the probe did not arrive: %v", pk)
+	}
+	for deadline := time.Now().Add(5 * time.Second); staleDeliveries(t, mh, id, "gencap/probe") != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("setup: the acknowledged probe is still queued")
+		}
+	}
+
 	commit()
 	if n := staleDeliveries(t, mh, id, "gencap/old"); n != 1 {
 		t.Fatalf("setup: %d stale deliveries queued, want 1", n)
 	}
 
-	pub := mh.Pods[0].Connect(t, id+"-pub")
-	defer pub.Close()
 	pub.Publish(t, "gencap/new", []byte("new"), 1, false)
 	expectOnly(t, fresh, "gencap/new", 300*time.Millisecond)
 }

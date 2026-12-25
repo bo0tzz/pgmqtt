@@ -2,7 +2,8 @@
 -- (0027, 0028), so that one queued for a session that has since been
 -- discarded is not sent to the session that follows it on the same
 -- client id. NULL, on every row from before 0028 and on what a broker of
--- the previous version queues itself, means "not known" and is delivered.
+-- the previous version inserts itself (a retained replay), means "not
+-- known" and is delivered.
 --
 -- No default, so this is a catalog change and does not rewrite the table.
 --
