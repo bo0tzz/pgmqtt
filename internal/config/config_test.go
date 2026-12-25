@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -230,6 +231,10 @@ func TestIntegerVariablesRejectUnparsable(t *testing.T) {
 
 func TestIntegerVariablesEmptyIsUnset(t *testing.T) {
 	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+	for _, key := range integerVariables {
+		t.Setenv(key, "")
+		os.Unsetenv(key)
+	}
 	want, err := FromEnv()
 	if err != nil {
 		t.Fatalf("FromEnv: %v", err)

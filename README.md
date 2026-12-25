@@ -178,7 +178,8 @@ Most knobs have sensible defaults. The ones you may want to set:
 
 A numeric setting that is not an integer in its range stops the broker
 at startup, and the error names the variable. An empty value counts as
-unset. A limit is turned off with 0; a negative value is refused.
+unset. A limit that can be turned off takes 0 for that; a negative
+value is refused.
 
 The full list is in `internal/config/config.go`; chart values are
 documented inline in `deploy/helm/pgmqtt/values.yaml`.
