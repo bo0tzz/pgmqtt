@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -71,6 +72,18 @@ func main() {
 		slog.SetDefault(logger)
 	}
 
+	// Bound before anything is written to Postgres: a broker that cannot
+	// serve its health endpoints must not register itself first.
+	var metricsLn net.Listener
+	if cfg.MetricsAddr != "" {
+		metricsLn, err = net.Listen("tcp", cfg.MetricsAddr)
+		if err != nil {
+			logger.Error("metrics listen", "addr", cfg.MetricsAddr, "err", err)
+			os.Exit(1)
+		}
+		logger.Info("metrics listening", "addr", metricsLn.Addr().String())
+	}
+
 	exitCode := 0
 	defer exitAfterDeferred(&exitCode)
 
@@ -105,13 +118,10 @@ func main() {
 	// disabled in operator.Run; we gather its registry alongside ours.
 	mtx.AddGatherer(ctrlmetrics.Registry)
 	eng.SetMetrics(mtx)
-	if cfg.MetricsAddr != "" {
+	if metricsLn != nil {
 		go func() {
 			defer recoverPanic(logger, "metrics serve")
-			logger.Info("metrics listening", "addr", cfg.MetricsAddr)
-			if err := mtx.Serve(ctx, cfg.MetricsAddr, pool); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Warn("metrics serve", "err", err)
-			}
+			metricsServeDone(logger, cancel, mtx.Serve(ctx, metricsLn, pool))
 		}()
 	}
 
@@ -193,6 +203,11 @@ func main() {
 		exitCode = 1
 		return
 	}
+	if metricsServerFailed.Load() {
+		logger.Error("exiting after metrics server failure")
+		exitCode = 1
+		return
+	}
 	logger.Info("shutdown complete")
 }
 
@@ -214,6 +229,22 @@ func recoverPanic(logger *slog.Logger, scope string) {
 		logger.Error("goroutine panic", "scope", scope,
 			"panic", r, "stack", string(debug.Stack()))
 	}
+}
+
+// metricsServerFailed is to the metrics server what operatorPanicked is to
+// the operator.
+var metricsServerFailed atomic.Bool
+
+// metricsServeDone takes what Metrics.Serve returned. Without the server
+// there are no health endpoints, so anything but a normal shutdown brings
+// the broker down the way fatalRecoverOperator does.
+func metricsServeDone(logger *slog.Logger, cancel context.CancelFunc, err error) {
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
+		return
+	}
+	logger.Error("metrics server stopped; broker exiting", "err", err)
+	metricsServerFailed.Store(true)
+	cancel()
 }
 
 // operatorPanicked records whether the operator goroutine has bailed

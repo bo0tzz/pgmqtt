@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -167,6 +168,24 @@ func FromEnv() (*Config, error) {
 	if maxFilterLevels < 0 {
 		return nil, fmt.Errorf("PGMQTT_MAX_FILTER_LEVELS must be >= 0 (0 = no cap), got %d", maxFilterLevels)
 	}
+	allowAnonymous, err := getenvBool("PGMQTT_ALLOW_ANONYMOUS")
+	if err != nil {
+		return nil, err
+	}
+	// Keep Alive is a two-byte integer on the wire.
+	keepaliveMax, err := getenvDuration("PGMQTT_KEEPALIVE_MAX_SEC", 60, 65535, time.Second)
+	if err != nil {
+		return nil, err
+	}
+	// Postgres takes statement_timeout as an int of milliseconds.
+	pgStatementTimeout, err := getenvDuration("PGMQTT_PG_STATEMENT_TIMEOUT_MS", 30000, math.MaxInt32, time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	janitorInterval, err := getenvDuration("PGMQTT_JANITOR_INTERVAL_MS", 1000, math.MaxInt32, time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
 	c := &Config{
 		DatabaseURL: os.Getenv("PGMQTT_DATABASE_URL"),
 		TCPAddr:     getenv("PGMQTT_TCP_ADDR", ":1883"),
@@ -179,13 +198,13 @@ func FromEnv() (*Config, error) {
 		TLSHost:        os.Getenv("PGMQTT_TLS_HOST"),
 		TLSPort:        getenvInt("PGMQTT_TLS_PORT", 8883),
 		WSSPort:        getenvInt("PGMQTT_WSS_PORT", 0),
-		AllowAnonymous: os.Getenv("PGMQTT_ALLOW_ANONYMOUS") == "true",
+		AllowAnonymous: allowAnonymous,
 
 		LeaderElectionID: getenvDefaultEmpty("PGMQTT_LEADER_ELECTION_ID", DefaultLeaderElectionID),
 		WatchNamespaces:  splitTrimmed(os.Getenv("PGMQTT_WATCH_NAMESPACES"), ","),
 
 		V5ReceiveMaximum:             uint16(receiveMaximum),
-		V5KeepaliveMax:               time.Duration(getenvInt("PGMQTT_KEEPALIVE_MAX_SEC", 60)) * time.Second,
+		V5KeepaliveMax:               keepaliveMax,
 		BcryptCost:                   getenvInt("PGMQTT_BCRYPT_COST", 10),
 		MaxQueuedDeliveriesPerClient: getenvInt("PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT", 10000),
 		MaxConnections:               getenvInt("PGMQTT_MAX_CONNECTIONS", 5000),
@@ -195,10 +214,10 @@ func FromEnv() (*Config, error) {
 		MaxPacketSize:                getenvInt("PGMQTT_MAX_PACKET_SIZE", 16*1024*1024),
 		MaxFilterLevels:              maxFilterLevels,
 		MetricsAddr:                  getenv("PGMQTT_METRICS_ADDR", ":9090"),
-		PGStatementTimeout:           time.Duration(getenvInt("PGMQTT_PG_STATEMENT_TIMEOUT_MS", 30000)) * time.Millisecond,
+		PGStatementTimeout:           pgStatementTimeout,
 		LogFormat:                    getenvDefaultEmpty("PGMQTT_LOG_FORMAT", "text"),
 		WSAllowedOrigins:             splitTrimmed(os.Getenv("PGMQTT_WS_ALLOWED_ORIGINS"), ","),
-		JanitorInterval:              time.Duration(getenvInt("PGMQTT_JANITOR_INTERVAL_MS", 1000)) * time.Millisecond,
+		JanitorInterval:              janitorInterval,
 		SlowStageLogMs:               getenvInt("PGMQTT_SLOW_STAGE_LOG_MS", 0),
 	}
 	if c.DatabaseURL == "" {
@@ -219,6 +238,12 @@ func FromEnv() (*Config, error) {
 	}
 	if c.PGStatementTimeout < 0 {
 		return nil, fmt.Errorf("PGMQTT_PG_STATEMENT_TIMEOUT_MS must be >= 0")
+	}
+	// mqtt_publish takes the cap as a Postgres int; a larger value would
+	// fail every PUBLISH.
+	if c.MaxQueuedDeliveriesPerClient > math.MaxInt32 {
+		return nil, fmt.Errorf("PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT is too large: got %d, the most is %d",
+			c.MaxQueuedDeliveriesPerClient, math.MaxInt32)
 	}
 	if c.MaxPacketSize < 0 || c.MaxPacketSize > 268435455 {
 		return nil, fmt.Errorf("PGMQTT_MAX_PACKET_SIZE must be in [0, 268435455]")
@@ -310,6 +335,30 @@ func splitTrimmed(s, sep string) []string {
 		return nil
 	}
 	return out
+}
+
+// getenvBool takes exactly "true" and "false"; unset or empty is false.
+// It is narrower than strconv.ParseBool on purpose: "1" or "TRUE" has always
+// meant false here, and must not start to mean true.
+func getenvBool(key string) (bool, error) {
+	switch v := os.Getenv(key); v {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be \"true\" or \"false\", got %q", key, v)
+	}
+}
+
+// getenvDuration reads an integer count of unit. It refuses a count over
+// max, which must be small enough that max*unit fits a time.Duration.
+func getenvDuration(key string, def, max int, unit time.Duration) (time.Duration, error) {
+	n := getenvInt(key, def)
+	if n > max {
+		return 0, fmt.Errorf("%s is too large: got %d, the most is %d", key, n, max)
+	}
+	return time.Duration(n) * unit, nil
 }
 
 // getenvIntStrict is getenvInt for settings where running on the default

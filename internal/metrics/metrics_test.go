@@ -109,24 +109,22 @@ func TestHandlerMergesExtraGatherers(t *testing.T) {
 	}
 }
 
-// TestServeBindsAndShutsDown verifies Serve listens on the supplied address,
+// TestServeBindsAndShutsDown verifies Serve serves on the supplied listener,
 // answers /metrics, and exits cleanly when the context is cancelled. The
 // server lifecycle is what the operator actually depends on; the registry
 // content is exercised in the test above.
 func TestServeBindsAndShutsDown(t *testing.T) {
 	m := New()
 
-	// Pick a free port up-front; pass it to Serve and check the URL works.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	addr := ln.Addr().String()
-	_ = ln.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
-	go func() { errCh <- m.Serve(ctx, addr, nil) }()
+	go func() { errCh <- m.Serve(ctx, ln, nil) }()
 
 	// Poll briefly for the server to bind.
 	deadline := time.Now().Add(2 * time.Second)
