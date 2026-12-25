@@ -14,7 +14,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: {{ include "pgmqtt.testPodName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
     app.kubernetes.io/component: test
@@ -25,7 +25,7 @@ spec:
   restartPolicy: Never
   containers:
     - name: mosq
-      image: {{ .Values.tests.image }}
+      image: {{ .Values.tests.image | quote }}
       command: ["sh", "-c"]
       args:
         - |
@@ -39,11 +39,11 @@ spec:
           grep -q hello /tmp/got
       env:
         - name: HOST
-          valueFrom: { secretKeyRef: { name: {{ $secret }}, key: host } }
+          valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: host } }
         - name: PORT
-          valueFrom: { secretKeyRef: { name: {{ $secret }}, key: port } }
+          valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: port } }
         - name: U
-          valueFrom: { secretKeyRef: { name: {{ $secret }}, key: username } }
+          valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: username } }
         - name: P
-          valueFrom: { secretKeyRef: { name: {{ $secret }}, key: password } }
+          valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: password } }
 {{- end }}

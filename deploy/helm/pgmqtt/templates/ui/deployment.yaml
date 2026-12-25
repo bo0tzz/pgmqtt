@@ -3,7 +3,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "pgmqtt.fullname" . }}-ui
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
     app.kubernetes.io/component: ui

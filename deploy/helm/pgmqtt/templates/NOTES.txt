@@ -20,7 +20,7 @@ Create an MQTT user (the broker reads from Postgres via the operator):
   kind: User
   metadata:
     name: ha
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
   EOF
   # The reconciler creates a Secret <name>-mqtt-credentials with
   # username/password/host/port/uri keys. Wire it into your app.

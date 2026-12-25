@@ -1,8 +1,8 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "pgmqtt.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "pgmqtt.fullname" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker
@@ -12,13 +12,21 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.service.type }}
+  {{- $loadBalancer := eq .Values.service.type "LoadBalancer" }}
+  {{- if or $loadBalancer (eq .Values.service.type "NodePort") }}
   {{- with .Values.service.externalTrafficPolicy }}
   externalTrafficPolicy: {{ . }}
   {{- end }}
+  {{- end }}
+  {{- if $loadBalancer }}
   {{- with .Values.service.loadBalancerIP }}
-  loadBalancerIP: {{ . }}
+  loadBalancerIP: {{ . | quote }}
+  {{- end }}
   {{- end }}
   {{- with .Values.service.loadBalancerSourceRanges }}
+  {{- if not $loadBalancer }}
+  {{- fail (printf "service.loadBalancerSourceRanges only restricts a LoadBalancer Service, and service.type is %s: remove the ranges or set service.type=LoadBalancer" $.Values.service.type) }}
+  {{- end }}
   loadBalancerSourceRanges:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -44,7 +52,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "pgmqtt.metricsServiceName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker

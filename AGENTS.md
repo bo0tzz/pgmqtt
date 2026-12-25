@@ -37,7 +37,7 @@ the binaries follows controller-runtime's in `go.mod`.
 What each tier closes that the prior tier misses:
 
 - **tier1** — vet, the whole Go suite under `-race`, chart lint, and a
-  couple of dozen chart renders, each strict-parsed and applied to a
+  few dozen chart renders, each strict-parsed and applied to a
   real API server as a server-side dry run. Catches compile errors,
   SQL-path and engine regressions, data races, what the operator does
   against a real API server (leader election, informers, the CRD's
@@ -152,7 +152,7 @@ Nothing automated checks the second point. `scripts/helm-check.sh`
 strict-parses every render, applies it to an API server and asserts on
 some of their content, but the env values are quoted, so the API server
 takes `"1.6777216e+07"` as the string it is. Nothing searches a render
-for scientific notation, and the script's values all
+for scientific notation, and the script's values for these envs all
 come from `--set`, which hands helm an integer and never reproduces the
 problem. When you add a numeric env to the chart, render it once with a
 value of a million or more given in a values file, and read the output.
