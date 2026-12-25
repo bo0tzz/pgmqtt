@@ -550,6 +550,18 @@ netpol_cases() {
         echo "$got" >&2
         return 1
     fi
+
+    # What --reuse-values gives an upgrade from a chart without the key.
+    render netpol-dns-key-missing \
+        --set database.url='postgres://x/y' \
+        --set networkPolicy.enabled=true \
+        --set networkPolicy.egress.dns=null
+    got="$(netpol_dns_rule netpol-dns-key-missing)"
+    if [ "$got" != "$want" ]; then
+        echo "helm-check: render 'netpol-dns-key-missing': without the key the DNS rule must be the default one:" >&2
+        echo "$got" >&2
+        return 1
+    fi
     [ "$(netpol_egress netpol-default | grep -c '^    - ')" -eq 3 ] || {
         echo "helm-check: render 'netpol-default' must have exactly the chart's three egress rules" >&2
         return 1
