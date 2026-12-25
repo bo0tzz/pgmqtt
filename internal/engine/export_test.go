@@ -34,6 +34,11 @@ func (e *Engine) SetBeforeClaimForTest(hook func(clientID string)) { e.beforeCla
 // Call it before Serve.
 func (e *Engine) SetAfterOwnershipForTest(hook func(clientID string)) { e.afterOwnership = hook }
 
+// SetHoldSenderForTest keeps the senders of the clients hold picks from
+// draining, so a test can drive their deliveries itself. They still carry
+// out a requested close. Call it before Serve.
+func (e *Engine) SetHoldSenderForTest(hold func(clientID string) bool) { e.holdSender = hold }
+
 // ClaimInflightForTest claims one queued delivery as the sender would.
 func (c *Conn) ClaimInflightForTest(ctx context.Context, deliveryID int64) (bool, error) {
 	return c.claimInflight(ctx, deliveryID, &packets.Packet{})

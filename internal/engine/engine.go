@@ -91,6 +91,10 @@ type Engine struct {
 	// transaction and its registration, with the client id. Tests only.
 	afterOwnership func(clientID string)
 
+	// holdSender, when it returns true for a client id, keeps that
+	// client's sender from draining. Tests only.
+	holdSender func(clientID string) bool
+
 	connectLocksMu sync.Mutex
 	connectLocks   map[string]*connectLock
 

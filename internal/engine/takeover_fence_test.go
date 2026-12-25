@@ -28,9 +28,10 @@ import (
 // stayed in flight for a connection that no longer existed.
 
 // fenceRig is a subscriber on one broker and a publisher on another
-// that share a database and nothing else: no listener runs, so what the
-// publisher stores never wakes the subscriber's sender, and the test
-// drives the sender's functions itself.
+// that share a database and nothing else. The subscriber's sender is
+// held and the test drives the sender's functions itself: even with no
+// listener, CONNECT kicks the sender, and on a slow machine that kick can
+// arrive after the publishes and have it claim the rows first.
 type fenceRig struct {
 	mh   *enginetest.MultiHarness
 	id   string
@@ -41,7 +42,10 @@ type fenceRig struct {
 
 func newFenceRig(t *testing.T, id string, subQoS byte, opts ...func(*packets.Packet)) *fenceRig {
 	t.Helper()
-	mh := enginetest.NewMultiHarness(t, 2, nil)
+	mh := enginetest.NewMultiHarness(t, 2, func(e *engine.Engine) func() {
+		e.SetHoldSenderForTest(func(clientID string) bool { return clientID == id })
+		return nil
+	})
 	sub := mh.Pods[0].Connect(t, id, append([]func(*packets.Packet){persistent}, opts...)...)
 	t.Cleanup(sub.Kill)
 	sub.Subscribe(t, "fence/#", subQoS)
