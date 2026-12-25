@@ -110,7 +110,7 @@
       "properties": {
         "type": {
           "type": "string",
-          "enum": ["ClusterIP", "NodePort", "LoadBalancer", "ExternalName"]
+          "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
         },
         "annotations": {
           "type": "object",
@@ -160,15 +160,19 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "minAvailable": {
+          "description": "A Pod count, or a percentage as a string (\"50%\"). Empty or null leaves the field out.",
           "oneOf": [
-            { "type": "integer", "minimum": 0 },
-            { "type": "string" }
+            { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+            { "type": "string", "pattern": "^([0-9]{1,9}|0*[0-9]{1,2}%|0*100%)?$" },
+            { "type": "null" }
           ]
         },
         "maxUnavailable": {
+          "description": "A Pod count, or a percentage as a string (\"50%\"). Empty or null leaves the field out.",
           "oneOf": [
-            { "type": "integer", "minimum": 0 },
-            { "type": "string" }
+            { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+            { "type": "string", "pattern": "^([0-9]{1,9}|0*[0-9]{1,2}%|0*100%)?$" },
+            { "type": "null" }
           ]
         }
       }
@@ -181,15 +185,19 @@
         "minReplicas": { "type": "integer", "minimum": 1 },
         "maxReplicas": { "type": "integer", "minimum": 1 },
         "targetCPUUtilizationPercentage": {
+          "description": "Percent of the Pods' requests, which may exceed 100. Empty or null leaves the metric out.",
           "oneOf": [
-            { "type": "integer", "minimum": 1, "maximum": 100 },
-            { "type": "string" }
+            { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            { "type": "string", "pattern": "^(0*[1-9][0-9]{0,8})?$" },
+            { "type": "null" }
           ]
         },
         "targetMemoryUtilizationPercentage": {
+          "description": "Percent of the Pods' requests, which may exceed 100. Empty or null leaves the metric out.",
           "oneOf": [
-            { "type": "integer", "minimum": 1, "maximum": 100 },
-            { "type": "string" }
+            { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            { "type": "string", "pattern": "^(0*[1-9][0-9]{0,8})?$" },
+            { "type": "null" }
           ]
         },
         "customMetrics": {
@@ -254,7 +262,7 @@
           "properties": {
             "type": {
               "type": "string",
-              "enum": ["ClusterIP", "NodePort", "LoadBalancer", "ExternalName"]
+              "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
             },
             "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
           }
@@ -443,7 +451,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "maxQueuedDeliveriesPerClient": { "type": "integer", "minimum": 0 },
+        "maxQueuedDeliveriesPerClient": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
         "maxConnections": { "type": "integer", "minimum": 0 },
         "maxInboundMsgsPerSec": { "type": "integer", "minimum": 0 },
         "maxPacketSize": { "type": "integer", "minimum": 0, "maximum": 268435455 },

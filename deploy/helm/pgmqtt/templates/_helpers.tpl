@@ -26,16 +26,16 @@ Create a default fully qualified app name.
 {{- end -}}
 
 {{- define "pgmqtt.labels" -}}
-helm.sh/chart: {{ include "pgmqtt.chart" . }}
-app.kubernetes.io/name: {{ include "pgmqtt.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+helm.sh/chart: {{ include "pgmqtt.chart" . | quote }}
+app.kubernetes.io/name: {{ include "pgmqtt.name" . | quote }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
 {{- define "pgmqtt.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "pgmqtt.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/name: {{ include "pgmqtt.name" . | quote }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
 {{- define "pgmqtt.serviceHost" -}}
@@ -97,4 +97,38 @@ longer than 48 is cut to make room for the suffix.
 */}}
 {{- define "pgmqtt.testPodName" -}}
 {{- printf "%s-test-roundtrip" (regexReplaceAll "[^a-z0-9]+$" (include "pgmqtt.fullname" . | trunc 48) "") -}}
+{{- end -}}
+
+{{/*
+"true" for a value that was given, including 0: `with` and `if` skip a
+zero, which is a meaningful maxUnavailable. Renders nothing for null and "".
+*/}}
+{{- define "pgmqtt.isSet" -}}
+{{- if not (or (kindIs "invalid" .) (eq (toString .) "")) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+A number given as a number or as a string of digits. `int` alone reads a
+string with a leading zero as octal.
+*/}}
+{{- define "pgmqtt.decimal" -}}
+{{- if kindIs "string" . -}}
+{{- atoi . -}}
+{{- else -}}
+{{- int . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+A PodDisruptionBudget count or percentage. The API server takes a string
+only as a percentage, so a string of digits is rendered as a number.
+*/}}
+{{- define "pgmqtt.intOrPercent" -}}
+{{- if and (kindIs "string" .) (hasSuffix "%" .) -}}
+{{- . | quote -}}
+{{- else -}}
+{{- include "pgmqtt.decimal" . -}}
+{{- end -}}
 {{- end -}}

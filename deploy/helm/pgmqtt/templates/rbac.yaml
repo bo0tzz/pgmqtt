@@ -42,8 +42,8 @@ roleRef:
   name: {{ include "pgmqtt.clusterScopedName" . | quote }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "pgmqtt.fullname" . }}
-    namespace: {{ .Release.Namespace }}
+    name: {{ include "pgmqtt.fullname" . | quote }}
+    namespace: {{ .Release.Namespace | quote }}
 ---
 # Namespace-scoped Role for the controller-runtime K8s Lease leader
 # election. The Lease lives in the same namespace as the broker Pods;
@@ -52,7 +52,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "pgmqtt.fullname" . }}-leader-election
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker
@@ -68,7 +68,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "pgmqtt.fullname" . }}-leader-election
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker
@@ -78,5 +78,5 @@ roleRef:
   name: {{ include "pgmqtt.fullname" . }}-leader-election
 subjects:
   - kind: ServiceAccount
-    name: {{ include "pgmqtt.fullname" . }}
-    namespace: {{ .Release.Namespace }}
+    name: {{ include "pgmqtt.fullname" . | quote }}
+    namespace: {{ .Release.Namespace | quote }}

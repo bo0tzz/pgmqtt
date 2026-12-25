@@ -1,0 +1,2 @@
+podDisruptionBudget:
+  maxUnavailable: 0

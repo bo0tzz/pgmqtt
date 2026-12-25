@@ -2,8 +2,8 @@
 apiVersion: grafana.integreatly.org/v1beta1
 kind: GrafanaDashboard
 metadata:
-  name: {{ include "pgmqtt.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "pgmqtt.fullname" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker

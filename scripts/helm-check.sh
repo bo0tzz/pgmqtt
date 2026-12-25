@@ -48,7 +48,7 @@ render() {
     local name="$1"; shift
     local dir="$OUT/$name"
     mkdir -p "$dir"
-    helm template pgmqtt "$CHART" --kube-version "$KUBE_VERSION" "$@" > "$dir/rendered.yaml"
+    helm template "${helm_release:-pgmqtt}" "$CHART" --kube-version "$KUBE_VERSION" "$@" > "$dir/rendered.yaml"
     test -s "$dir/rendered.yaml"
     printf 'resources:\n  - rendered.yaml\n' > "$dir/kustomization.yaml"
     if ! kustomize build "$dir" > /dev/null; then
@@ -237,14 +237,35 @@ lacks() {
     fi
 }
 
-# service <name> <service name>: one Service of an earlier render.
-service() {
-    awk -v want="  name: $2" '
-        function flush() { if (doc ~ /(^|\n)kind: Service\n/ && index(doc, want "\n")) printf "%s", doc; doc = "" }
+# object <name> <kind> <object name>: one object of an earlier render.
+object() {
+    awk -v kind="kind: $2" -v want="  name: $3" -v quoted="  name: \"$3\"" '
+        function flush() { if (index("\n" doc, "\n" kind "\n") && (index(doc, want "\n") || index(doc, quoted "\n"))) printf "%s", doc; doc = "" }
         /^---/ { flush(); next }
         { doc = doc $0 "\n" }
         END { flush() }
     ' "$OUT/$1/rendered.yaml"
+}
+
+service() {
+    object "$1" Service "$2"
+}
+
+# pdb_has / pdb_lacks <name> <fixed string>: the Deployment's strategy has
+# a maxUnavailable too, so these look at the budget alone.
+pdb_has() {
+    object "$1" PodDisruptionBudget pgmqtt | grep -qF -- "$2" || {
+        echo "helm-check: render '$1': the PodDisruptionBudget is missing: $2" >&2
+        return 1
+    }
+}
+
+pdb_lacks() {
+    pdb_has "$1" 'kind: PodDisruptionBudget' || return 1
+    if object "$1" PodDisruptionBudget pgmqtt | grep -qF -- "$2"; then
+        echo "helm-check: render '$1': the PodDisruptionBudget must not contain: $2" >&2
+        return 1
+    fi
 }
 
 # service_has / service_lacks <name> <service name> <fixed string>
@@ -277,6 +298,212 @@ refuses() {
         return 1
     fi
     echo "helm-check: $name OK (refused)"
+}
+
+# A budget gets exactly one of its two fields: the API server refuses
+# both, and `with` used to drop a maxUnavailable of 0.
+pdb_cases() {
+    render pdb-max-unavailable \
+        --set database.url='postgres://x/y' \
+        --set podDisruptionBudget.maxUnavailable=1
+    pdb_has pdb-max-unavailable 'maxUnavailable: 1'
+    pdb_lacks pdb-max-unavailable 'minAvailable:'
+
+    # --set hands helm an integer and a values file a float, and the two
+    # zeros do not test alike in a template.
+    render pdb-max-unavailable-zero-set \
+        --set database.url='postgres://x/y' \
+        --set podDisruptionBudget.maxUnavailable=0
+    pdb_has pdb-max-unavailable-zero-set 'maxUnavailable: 0'
+    pdb_lacks pdb-max-unavailable-zero-set 'minAvailable:'
+    render pdb-max-unavailable-zero-file \
+        --set database.url='postgres://x/y' \
+        -f "$CHART/ci/pdb-max-unavailable-zero-values.yaml"
+    pdb_has pdb-max-unavailable-zero-file 'maxUnavailable: 0'
+    pdb_lacks pdb-max-unavailable-zero-file 'minAvailable:'
+
+    render pdb-min-available-zero \
+        --set database.url='postgres://x/y' \
+        -f "$CHART/ci/pdb-min-available-zero-values.yaml"
+    pdb_has pdb-min-available-zero 'minAvailable: 0'
+
+    render pdb-percent \
+        --set database.url='postgres://x/y' \
+        --set replicaCount=4 \
+        --set-string podDisruptionBudget.minAvailable=050%
+    pdb_has pdb-percent 'minAvailable: "050%"'
+
+    # The API server takes a string only as a percentage.
+    render pdb-digit-string \
+        --set database.url='postgres://x/y' \
+        --set replicaCount=20 \
+        --set-string podDisruptionBudget.maxUnavailable=010
+    pdb_has pdb-digit-string 'maxUnavailable: 10'
+
+    # A budget with neither field is valid. It blocks every eviction.
+    render pdb-neither \
+        --set database.url='postgres://x/y' \
+        --set-string podDisruptionBudget.minAvailable=
+    pdb_lacks pdb-neither 'minAvailable:'
+    pdb_lacks pdb-neither 'maxUnavailable:'
+    render pdb-null \
+        --set database.url='postgres://x/y' \
+        --set podDisruptionBudget.minAvailable=null \
+        --set podDisruptionBudget.maxUnavailable=null
+    pdb_lacks pdb-null 'minAvailable:'
+
+    refuses pdb-percent-over-100 'podDisruptionBudget' \
+        --set database.url='postgres://x/y' \
+        --set-string podDisruptionBudget.maxUnavailable=101%
+    refuses pdb-count-over-int32 'podDisruptionBudget' \
+        --set database.url='postgres://x/y' \
+        --set podDisruptionBudget.maxUnavailable=2147483648
+    refuses pdb-not-a-count 'podDisruptionBudget' \
+        --set database.url='postgres://x/y' \
+        --set-string podDisruptionBudget.minAvailable=half
+}
+
+# Strings that YAML reads as a number or a boolean when they are printed
+# bare, in fields the API server wants a string in.
+quoting_cases() {
+    render yaml-typed-strings \
+        --namespace 1234 \
+        -f "$CHART/ci/yaml-typed-strings-values.yaml" \
+        --set service.type=LoadBalancer \
+        --set ui.enabled=true \
+        --set autoscaling.enabled=true \
+        --set networkPolicy.enabled=true \
+        --set serviceMonitor.enabled=true \
+        --set grafana.dashboard.enabled=true
+    has yaml-typed-strings 'name: "5678"'
+    has yaml-typed-strings 'namespace: "1234"'
+    has yaml-typed-strings 'priorityClassName: "1234"'
+    has yaml-typed-strings 'runtimeClassName: "007"'
+    has yaml-typed-strings 'key: "yes"'
+    has yaml-typed-strings 'loadBalancerIP: "1234"'
+    has yaml-typed-strings 'image: "1234"'
+    has yaml-typed-strings 'secretKeyRef: { name: "007", key: host }'
+
+    # A release may be named like a number too.
+    helm_release=4321 render numeric-release \
+        --set database.url='postgres://x/y' \
+        --set-string nameOverride=8765
+    has numeric-release 'app.kubernetes.io/instance: "4321"'
+    has numeric-release 'app.kubernetes.io/name: "8765"'
+}
+
+service_cases() {
+    # Fields of an external Service are left off a ClusterIP one, where
+    # the API server refuses externalTrafficPolicy.
+    render service-clusterip-external-fields \
+        --set database.url='postgres://x/y' \
+        --set service.externalTrafficPolicy=Local \
+        --set service.loadBalancerIP=192.0.2.10
+    service_lacks service-clusterip-external-fields pgmqtt 'externalTrafficPolicy'
+    service_lacks service-clusterip-external-fields pgmqtt 'loadBalancerIP'
+
+    render service-nodeport \
+        --set database.url='postgres://x/y' \
+        --set service.type=NodePort \
+        --set service.externalTrafficPolicy=Local \
+        --set service.loadBalancerIP=192.0.2.10
+    service_has service-nodeport pgmqtt 'externalTrafficPolicy: Local'
+    service_lacks service-nodeport pgmqtt 'loadBalancerIP'
+
+    render service-loadbalancer-fields \
+        --set database.url='postgres://x/y' \
+        --set service.type=LoadBalancer \
+        --set service.externalTrafficPolicy=Local \
+        --set service.loadBalancerIP=192.0.2.10 \
+        --set 'service.loadBalancerSourceRanges={10.0.0.0/8}'
+    service_has service-loadbalancer-fields pgmqtt 'externalTrafficPolicy: Local'
+    service_has service-loadbalancer-fields pgmqtt 'loadBalancerIP: "192.0.2.10"'
+    service_has service-loadbalancer-fields pgmqtt '- 10.0.0.0/8'
+
+    # A restriction that does not apply must not render as if it did.
+    refuses source-ranges-clusterip 'service.loadBalancerSourceRanges only restricts a LoadBalancer' \
+        --set database.url='postgres://x/y' \
+        --set 'service.loadBalancerSourceRanges={10.0.0.0/8}'
+    refuses source-ranges-nodeport 'service.loadBalancerSourceRanges only restricts a LoadBalancer' \
+        --set database.url='postgres://x/y' \
+        --set service.type=NodePort \
+        --set 'service.loadBalancerSourceRanges={10.0.0.0/8}'
+
+    # The chart sets no spec.externalName, which that type requires.
+    refuses service-externalname 'service' \
+        --set database.url='postgres://x/y' \
+        --set service.type=ExternalName
+    refuses ui-service-externalname 'ui' \
+        --set database.url='postgres://x/y' \
+        --set ui.enabled=true \
+        --set ui.service.type=ExternalName
+}
+
+hpa_cases() {
+    refuses hpa-min-over-max 'autoscaling.minReplicas (5) is greater than autoscaling.maxReplicas (3)' \
+        --set database.url='postgres://x/y' \
+        --set autoscaling.enabled=true \
+        --set autoscaling.minReplicas=5 \
+        --set autoscaling.maxReplicas=3
+
+    # Without metrics the API server defaults the HPA to 80% CPU; an empty
+    # `metrics:` key would be a null it has to drop.
+    render hpa-no-metrics \
+        --set database.url='postgres://x/y' \
+        --set autoscaling.enabled=true \
+        --set-string autoscaling.targetCPUUtilizationPercentage=
+    has hpa-no-metrics 'kind: HorizontalPodAutoscaler'
+    lacks hpa-no-metrics 'metrics:'
+
+    render hpa-targets \
+        --set database.url='postgres://x/y' \
+        --set autoscaling.enabled=true \
+        --set autoscaling.targetCPUUtilizationPercentage=150 \
+        --set-string autoscaling.targetMemoryUtilizationPercentage=080
+    has hpa-targets 'averageUtilization: 150'
+    has hpa-targets 'averageUtilization: 80'
+
+    refuses hpa-target-not-a-number 'targetCPUUtilizationPercentage' \
+        --set database.url='postgres://x/y' \
+        --set autoscaling.enabled=true \
+        --set-string autoscaling.targetCPUUtilizationPercentage=70%
+    refuses hpa-target-zero 'targetMemoryUtilizationPercentage' \
+        --set database.url='postgres://x/y' \
+        --set autoscaling.enabled=true \
+        --set autoscaling.targetMemoryUtilizationPercentage=0
+}
+
+# Two container ports of one number make server-side apply refuse the
+# Deployment, and the second server cannot bind anyway.
+port_cases() {
+    refuses listeners-share-port 'listeners.tcp.port and listeners.ws.port are both 1883' \
+        --set database.url='postgres://x/y' \
+        --set listeners.ws.port=1883
+    refuses metrics-on-tcp-port 'metrics.port and listeners.tcp.port are both 1883' \
+        --set database.url='postgres://x/y' \
+        --set metrics.port=1883
+    refuses metrics-on-ws-port 'metrics.port and listeners.ws.port are both 9090' \
+        --set database.url='postgres://x/y' \
+        --set listeners.ws.port=9090
+    refuses metrics-on-ws-port-probes-only 'metrics.port and listeners.ws.port are both 9090' \
+        --set database.url='postgres://x/y' \
+        --set metrics.enabled=false \
+        --set listeners.ws.port=9090
+
+    # A disabled listener or a stopped HTTP server holds no port.
+    render port-of-disabled-listener \
+        --set database.url='postgres://x/y' \
+        --set listeners.ws.enabled=false \
+        --set listeners.ws.port=1883
+    render port-of-stopped-http-server \
+        --set database.url='postgres://x/y' \
+        --set metrics.enabled=false \
+        --set probes.useHTTP=false \
+        --set metrics.port=1883
+
+    refuses queue-cap-over-int32 'maxQueuedDeliveriesPerClient' \
+        --set database.url='postgres://x/y' \
+        --set limits.maxQueuedDeliveriesPerClient=2147483648
 }
 
 # What internal/db/dbtest takes for "set", so both read CI the same way.
@@ -403,7 +630,7 @@ renders() {
         --set global.anything=x \
         --set probes.liveness.initialDelaySeconds=0 \
         --set probes.readiness.initialDelaySeconds=0
-    has overrides 'app.kubernetes.io/name: broker'
+    has overrides 'app.kubernetes.io/name: "broker"'
     has overrides 'name: mqtt-leader-election'
     # Cluster-scoped names carry the namespace; the Lease name follows the
     # release.
@@ -515,6 +742,12 @@ renders() {
     lacks everything 'by (job)'
     # `job` is the chart's fullname, which follows the release name.
     lacks everything 'job=\"'
+
+    pdb_cases
+    quoting_cases
+    service_cases
+    hpa_cases
+    port_cases
 
     render netpol-pinned \
         --set database.url='postgres://x/y' \

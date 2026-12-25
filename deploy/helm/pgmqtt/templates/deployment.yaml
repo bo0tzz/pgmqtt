@@ -1,11 +1,23 @@
-{{- if not (or .Values.listeners.tcp.enabled .Values.listeners.ws.enabled) }}
+{{- $tcp := .Values.listeners.tcp }}
+{{- $ws := .Values.listeners.ws }}
+{{- if not (or $tcp.enabled $ws.enabled) }}
 {{- fail "listeners.tcp.enabled and listeners.ws.enabled are both false: pgmqttd exits at startup without a listener" }}
+{{- end }}
+{{- if and $tcp.enabled $ws.enabled (eq (int $tcp.port) (int $ws.port)) }}
+{{- fail (printf "listeners.tcp.port and listeners.ws.port are both %d: each listener needs its own port" (int $tcp.port)) }}
+{{- end }}
+{{- if include "pgmqtt.httpServerEnabled" . }}
+{{- range $name, $listener := .Values.listeners }}
+{{- if and $listener.enabled (eq (int $listener.port) (int $.Values.metrics.port)) }}
+{{- fail (printf "metrics.port and listeners.%s.port are both %d: the metrics and health server needs its own port" $name (int $listener.port)) }}
+{{- end }}
+{{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "pgmqtt.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "pgmqtt.fullname" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgmqtt.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker
@@ -35,27 +47,27 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "pgmqtt.fullname" . }}
+      serviceAccountName: {{ include "pgmqtt.fullname" . | quote }}
       automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.priorityClassName }}
-      priorityClassName: {{ . }}
+      priorityClassName: {{ . | quote }}
       {{- end }}
       {{- if .Values.hostNetwork }}
       hostNetwork: true
       {{- end }}
       {{- with .Values.dnsPolicy }}
-      dnsPolicy: {{ . }}
+      dnsPolicy: {{ . | quote }}
       {{- end }}
       {{- with .Values.dnsConfig }}
       dnsConfig:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.runtimeClassName }}
-      runtimeClassName: {{ . }}
+      runtimeClassName: {{ . | quote }}
       {{- end }}
       {{- with .Values.podSecurityContext }}
       securityContext:
@@ -84,8 +96,8 @@ spec:
               {{- if .Values.database.existingSecret }}
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.database.existingSecret }}
-                  key: {{ .Values.database.existingSecretKey }}
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.existingSecretKey | quote }}
               {{- else }}
               value: {{ required "database.url is required when database.existingSecret is empty" .Values.database.url | quote }}
               {{- end }}
