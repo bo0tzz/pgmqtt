@@ -199,12 +199,18 @@ jobs:
           # chart's default ("uri"), which is what CNPG's <cluster>-app
           # Secret actually provides. This is the regression guard for
           # issue #1.
+          #
+          # kind's API server is on the host network, which the policy's
+          # fallback selectors do not match.
+          api_server="$(kubectl -n default get endpointslices kubernetes -o jsonpath='{.endpoints[0].addresses[0]}')"
           helm install pgmqtt deploy/helm/pgmqtt \
             --namespace mqtt \
             --set image.repository=pgmqtt \
             --set image.tag=ci \
             --set image.pullPolicy=IfNotPresent \
-            --set database.existingSecret=pgmqtt-pg-app
+            --set database.existingSecret=pgmqtt-pg-app \
+            --set networkPolicy.enabled=true \
+            --set "networkPolicy.egress.kubernetesAPI[0].ipBlock.cidr=${api_server}/32"
           kubectl -n mqtt rollout status deployment/pgmqtt --timeout=180s
       - name: apply User and exercise round-trip
         run: bash .github/ci/smoke-in-cluster.sh

@@ -184,6 +184,22 @@ value is refused.
 The full list is in `internal/config/config.go`; chart values are
 documented inline in `deploy/helm/pgmqtt/values.yaml`.
 
+### NetworkPolicy
+
+`networkPolicy.enabled=true` restricts the broker Pods. Egress is set
+per destination under `networkPolicy.egress`:
+
+| Value | Allows | Default |
+| - | - | - |
+| `dns` | Port 53 to these peers | Pods labelled `k8s-app: kube-dns`; an empty list allows any destination |
+| `postgres`, `postgresPort` | The Postgres port to these peers | Any destination on 5432 |
+| `kubernetesAPI` | TCP 443 and 6443 to these peers | API server Pods by label, and all of `kube-system` |
+| `extra` | Whole egress rules of your own | None |
+
+Most network plugins do not match host-network Pods by selector. With
+NodeLocal DNSCache, or an API server on the host network, set `dns` or
+`kubernetesAPI` to an `ipBlock`.
+
 ## Upgrading
 
 A broker applies its migrations when it starts, so a rolling upgrade
