@@ -109,9 +109,11 @@ type Engine struct {
 	conns       map[string]*Conn // client_id -> *Conn
 	openConns   atomic.Int64     // accepted-but-not-yet-closed sockets, regardless of CONNECT state
 
-	// ends: see rememberedEnd. Keyed by client id.
-	endsMu sync.Mutex
-	ends   map[string]*rememberedEnd
+	// ends and overrides, both keyed by client id: see rememberedEnd and
+	// disconnectOverride.
+	endsMu    sync.Mutex
+	ends      map[string]*rememberedEnd
+	overrides map[string][]disconnectOverride
 
 	// Runtime-tunable knobs. Stored as atomics so test setters don't race
 	// with the accept loop / dispatch path. Populated from cfg in New().

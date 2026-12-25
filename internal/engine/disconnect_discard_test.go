@@ -301,6 +301,9 @@ func TestLostSessionEndKeepsDisconnect(t *testing.T) {
 		wantGone   bool
 		wantWill   string
 		wantExpiry float64
+		// again: the client connects and leaves once more before the row comes back.
+		again bool
+		wait  time.Duration
 	}{
 		{name: "kept",
 			connect: []func(*packets.Packet){withExpiry(3600)}, wantExpiry: 3600},
@@ -313,6 +316,13 @@ func TestLostSessionEndKeepsDisconnect(t *testing.T) {
 		{name: "expiry to zero",
 			connect:    []func(*packets.Packet){withExpiry(3600)},
 			disconnect: []func(*packets.Packet){setExpiry(0)}, wantGone: true},
+		{name: "expiry elapsed",
+			connect:    []func(*packets.Packet){withExpiry(3600)},
+			disconnect: []func(*packets.Packet){setExpiry(1)},
+			wait:       2100 * time.Millisecond, wantGone: true},
+		{name: "left twice",
+			connect: []func(*packets.Packet){withExpiry(3600)},
+			again:   true, wantExpiry: 3600},
 		{name: "will asked for",
 			connect:    []func(*packets.Packet){withExpiry(3600)},
 			disconnect: []func(*packets.Packet){func(p *packets.Packet) { p.ReasonCode = 0x04 }},
@@ -338,16 +348,25 @@ func TestLostSessionEndKeepsDisconnect(t *testing.T) {
 					t.Fatalf("save row: %v", err)
 				}
 				c.Disconnect(t, tc.disconnect...)
-				deadline := time.Now().Add(5 * time.Second)
-				for {
-					if s := snapshotSession(t, mh, "leaver"); !s.exists || s.brokerID == nil {
-						break
+				waitEnded := func() {
+					t.Helper()
+					deadline := time.Now().Add(5 * time.Second)
+					for {
+						if s := snapshotSession(t, mh, "leaver"); !s.exists || s.brokerID == nil {
+							return
+						}
+						if time.Now().After(deadline) {
+							t.Fatal("session end not recorded after DISCONNECT")
+						}
+						time.Sleep(10 * time.Millisecond)
 					}
-					if time.Now().After(deadline) {
-						t.Fatal("session end not recorded after DISCONNECT")
-					}
-					time.Sleep(10 * time.Millisecond)
 				}
+				waitEnded()
+				if tc.again {
+					pod.Connect(t, "leaver", tc.connect...).Disconnect(t)
+					waitEnded()
+				}
+				time.Sleep(tc.wait)
 
 				if _, err := mh.Pool.Exec(ctx, `DELETE FROM sessions WHERE client_id='leaver'`); err != nil {
 					t.Fatalf("drop ended row: %v", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -409,10 +410,10 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 		if c, ok := e.ConnFor(r.clientID); ok && c.sessionToken == r.token {
 			continue
 		}
-		if remembered, ok := e.rememberedEndOf(r.clientID, r.token); ok && remembered.recordedAt.IsZero() {
+		if e.endPending(r.clientID, r.token) {
 			continue
 		}
-		ended, err := e.endSessionFromRow(ctx, self, r)
+		ended, err := e.endSessionFromRow(ctx, self, r, e.overrideFor(r.clientID, r.token))
 		if err != nil {
 			e.logger.Warn("end orphaned session", "client", r.clientID, "err", err)
 			continue
@@ -425,24 +426,24 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 }
 
 // endSessionFromRow ends a session this broker owns but holds no
-// connection for. A row whose end this broker remembers recording is
-// back as it was before (a failover lost the transaction), so what the
-// DISCONNECT changed is applied to it again.
-func (e *Engine) endSessionFromRow(ctx context.Context, self uuid.UUID, r sessionRow) (bool, error) {
+// connection for. With an override, the row is back as it was before
+// this broker recorded its end (a failover lost the transaction), and
+// what the DISCONNECT changed is applied to it again.
+func (e *Engine) endSessionFromRow(ctx context.Context, self uuid.UUID, r sessionRow, o *disconnectOverride) (bool, error) {
 	end := sessionEndFromRow(self, r)
-	if remembered, ok := e.rememberedEndOf(r.clientID, r.token); ok {
-		if remembered.end.WillDiscarded {
+	if o != nil {
+		if o.willDiscarded {
 			end.Will = nil
 		}
-		if remembered.end.ExpiryChanged {
-			end.Expiry = remembered.end.after(time.Since(remembered.closedAt)).Expiry
+		if o.expiryChanged {
+			end.Expiry = sessionEnd{Expiry: o.expiry}.after(time.Since(o.closedAt)).Expiry
 		}
 	}
 	return e.endSession(ctx, end)
 }
 
 // rememberedEnd is the end of a client's last connection to this broker,
-// kept in memory for as long as the session's row may not say it.
+// kept in memory until the session's row says it.
 //
 // The row cannot stand in for it: a DISCONNECT may have discarded the
 // will the row still holds [MQTT-3.1.2-10], or changed the Session Expiry
@@ -455,11 +456,20 @@ type rememberedEnd struct {
 	// failed: the connection's own attempt to record the end is over
 	// and did not succeed, so it is the sweep's to retry.
 	failed bool
-	// recordedAt is zero until the end is recorded. Then only what the
-	// DISCONNECT changed is kept, without the will, for rememberEndFor:
-	// a failover can lose the transaction that recorded it and bring the
-	// row back as it was.
-	recordedAt time.Time
+}
+
+// disconnectOverride is what a DISCONNECT changed in a session whose end
+// has been recorded. It is kept for rememberEndFor, because a failover
+// can lose the transaction that recorded it and bring the row back as it
+// was. It holds no will: one that was published may not be published
+// again from memory.
+type disconnectOverride struct {
+	token         uuid.UUID
+	willDiscarded bool
+	expiryChanged bool
+	expiry        *uint32
+	closedAt      time.Time
+	recordedAt    time.Time
 }
 
 // rememberEndFor outlasts the time a broker takes to notice a failover
@@ -485,45 +495,68 @@ func (e *Engine) endAttempted(s sessionEnd, err error) {
 	e.endsMu.Lock()
 	defer e.endsMu.Unlock()
 	r := e.ends[s.ClientID]
-	if r == nil || r.end.Token != s.Token || !r.recordedAt.IsZero() {
+	if r == nil || r.end.Token != s.Token {
 		return
 	}
-	switch {
-	case err != nil:
+	if err != nil {
 		r.failed = true
-	case s.WillDiscarded || s.ExpiryChanged:
-		r.end.Will = nil
-		r.recordedAt = time.Now()
-	default:
-		delete(e.ends, s.ClientID)
+		return
+	}
+	delete(e.ends, s.ClientID)
+	if s.WillDiscarded || s.ExpiryChanged {
+		if e.overrides == nil {
+			e.overrides = make(map[string][]disconnectOverride)
+		}
+		e.overrides[s.ClientID] = append(e.overrides[s.ClientID], disconnectOverride{
+			token:         s.Token,
+			willDiscarded: s.WillDiscarded,
+			expiryChanged: s.ExpiryChanged,
+			expiry:        r.end.Expiry,
+			closedAt:      r.closedAt,
+			recordedAt:    time.Now(),
+		})
 	}
 }
 
-// rememberedEndOf returns a copy of what is remembered for the session.
-func (e *Engine) rememberedEndOf(clientID string, token uuid.UUID) (rememberedEnd, bool) {
+// endPending reports whether the end of this session is remembered and
+// not yet recorded.
+func (e *Engine) endPending(clientID string, token uuid.UUID) bool {
 	e.endsMu.Lock()
 	defer e.endsMu.Unlock()
 	r := e.ends[clientID]
-	if r == nil || r.end.Token != token {
-		return rememberedEnd{}, false
+	return r != nil && r.end.Token == token
+}
+
+func (e *Engine) overrideFor(clientID string, token uuid.UUID) *disconnectOverride {
+	e.endsMu.Lock()
+	defer e.endsMu.Unlock()
+	for _, o := range e.overrides[clientID] {
+		if o.token == token {
+			return &o
+		}
 	}
-	return *r, true
+	return nil
 }
 
 // recordFailedEnds tries again to end the sessions whose end could not
-// be recorded when their connection closed, and forgets the ends that
-// were recorded long enough ago.
+// be recorded when their connection closed, and forgets the overrides
+// that are old enough.
 func (e *Engine) recordFailedEnds(ctx context.Context) {
 	e.endsMu.Lock()
 	var failed []rememberedEnd
-	for clientID, r := range e.ends {
-		switch {
-		case r.recordedAt.IsZero():
-			if r.failed {
-				failed = append(failed, *r)
-			}
-		case time.Since(r.recordedAt) > rememberEndFor:
-			delete(e.ends, clientID)
+	for _, r := range e.ends {
+		if r.failed {
+			failed = append(failed, *r)
+		}
+	}
+	for clientID, os := range e.overrides {
+		os = slices.DeleteFunc(os, func(o disconnectOverride) bool {
+			return time.Since(o.recordedAt) > rememberEndFor
+		})
+		if len(os) == 0 {
+			delete(e.overrides, clientID)
+		} else {
+			e.overrides[clientID] = os
 		}
 	}
 	e.endsMu.Unlock()
@@ -542,23 +575,27 @@ func (e *Engine) recordFailedEnds(ctx context.Context) {
 // ended, and put it out of reach of a later retry.
 func (e *Engine) recordEndBeforeConnect(ctx context.Context, clientID string) error {
 	e.endsMu.Lock()
-	var remembered rememberedEnd
+	var pending *rememberedEnd
 	if r := e.ends[clientID]; r != nil {
-		remembered = *r
+		pending = new(*r)
 	}
+	overrides := slices.Clone(e.overrides[clientID])
 	e.endsMu.Unlock()
-	switch {
-	case remembered.end.ClientID == "":
-		return nil
-	case remembered.recordedAt.IsZero():
-		return e.recordRememberedEnd(ctx, remembered)
+	if pending != nil {
+		if err := e.recordRememberedEnd(ctx, *pending); err != nil {
+			return err
+		}
 	}
+	if len(overrides) == 0 {
+		return nil
+	}
+	self := e.BrokerID()
 	ctx, cancel := context.WithTimeout(ctx, retryEndTimeout)
 	defer cancel()
 	rows, err := e.pool.Query(ctx, `
 		SELECT `+sessionRowColumns+` FROM sessions
-		 WHERE client_id=$1 AND session_token=$2 AND broker_id=$3
-	`, clientID, remembered.end.Token, remembered.end.Owner)
+		 WHERE client_id=$1 AND broker_id=$2
+	`, clientID, self)
 	if err != nil {
 		return err
 	}
@@ -567,8 +604,13 @@ func (e *Engine) recordEndBeforeConnect(ctx context.Context, clientID string) er
 		return err
 	}
 	for _, r := range sessions {
-		if _, err := e.endSessionFromRow(ctx, remembered.end.Owner, r); err != nil {
-			return err
+		for _, o := range overrides {
+			if o.token != r.token {
+				continue
+			}
+			if _, err := e.endSessionFromRow(ctx, self, r, &o); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
