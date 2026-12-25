@@ -161,15 +161,6 @@ documented inline in `deploy/helm/pgmqtt/values.yaml`.
 
 ## Upgrading
 
-**Topic filter levels** (new after 0.4.0). A SUBSCRIBE topic filter
-with more than 128 levels is now refused: SUBACK 0x8F on MQTT 5, 0x80
-on 3.1.1. MQTT itself sets no limit on the levels. Set
-`PGMQTT_MAX_FILTER_LEVELS` (chart: `limits.maxFilterLevels`) to raise
-the cap, or to 0 for none. A subscription stored before the upgrade
-keeps working until its session ends or the client unsubscribes;
-subscribing to it again is refused and leaves it as it was. PUBLISH
-and will topics are not capped.
-
 A broker applies its migrations when it starts, so a rolling upgrade
 has old and new Pods on the new schema for a while. Usually that is
 safe. One migration is not:

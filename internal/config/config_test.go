@@ -231,10 +231,6 @@ func TestReceiveMaximumOutOfRangeIsRejected(t *testing.T) {
 
 func TestMaxFilterLevels(t *testing.T) {
 	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x/y")
-	c, err := FromEnv()
-	if err != nil || c.MaxFilterLevels != 128 {
-		t.Fatalf("unset: got %v, %v; want 128", c, err)
-	}
 	for v, want := range map[string]int{"": 128, "0": 0, "1": 1, "4096": 4096} {
 		t.Setenv("PGMQTT_MAX_FILTER_LEVELS", v)
 		c, err := FromEnv()
