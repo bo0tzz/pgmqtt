@@ -2,12 +2,14 @@ package engine_test
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/mochi-mqtt/server/v2/packets"
 
 	"github.com/bo0tzz/pgmqtt/internal/engine/enginetest"
+	mqttwire "github.com/bo0tzz/pgmqtt/internal/mqtt"
 )
 
 // failSessionEndOf makes every attempt to end clientID's session fail
@@ -142,6 +144,68 @@ func TestReconnectFindsUnrecordedDisconnect(t *testing.T) {
 			t.Errorf("discarded will was published: retained payload %q", got)
 		}
 	})
+	t.Run("end still failing", func(t *testing.T) {
+		t.Parallel()
+		mh := enginetest.NewMultiHarness(t, 1, nil)
+		pod := mh.Pods[0]
+		c := pod.Connect(t, "leaver", withExpiry(3600))
+		c.Subscribe(t, "leaver/in", 1)
+		heal := failSessionEndOf(t, mh, "leaver")
+		c.Disconnect(t, func(p *packets.Packet) {
+			p.Properties.SessionExpiryInterval = 0
+			p.Properties.SessionExpiryIntervalFlag = true
+		})
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, ok := pod.Engine.ConnFor("leaver"); !ok {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("connection still registered after DISCONNECT")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		nc, err := net.DialTimeout("tcp", pod.TCPAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer nc.Close()
+		connect := &packets.Packet{
+			FixedHeader:     packets.FixedHeader{Type: packets.Connect},
+			ProtocolVersion: mqttwire.ProtocolMQTT5,
+			Connect: packets.ConnectParams{
+				ProtocolName:     []byte("MQTT"),
+				Keepalive:        60,
+				ClientIdentifier: "leaver",
+				Username:         []byte("test"),
+				UsernameFlag:     true,
+				Password:         []byte("test"),
+				PasswordFlag:     true,
+			},
+		}
+		withExpiry(3600)(connect)
+		if err := mqttwire.Write(nc, connect); err != nil {
+			t.Fatalf("write connect: %v", err)
+		}
+		_ = nc.SetReadDeadline(time.Now().Add(10 * time.Second))
+		r := mqttwire.NewReader(nc)
+		r.ProtocolVersion = mqttwire.ProtocolMQTT5
+		if resp, err := r.Read(); err == nil {
+			t.Fatalf("CONNECT answered (type %d, reason %d, Session Present %v) while the end of the last connection could not be recorded",
+				resp.FixedHeader.Type, resp.ReasonCode, resp.SessionPresent)
+		}
+
+		heal()
+		again := pod.Connect(t, "leaver", withExpiry(3600))
+		defer again.Close()
+		if again.SessionPresent {
+			t.Error("Session Present 1 for a session that ended at DISCONNECT")
+		}
+		if n := countRows(t, mh, `SELECT count(*) FROM subscriptions WHERE client_id='leaver'`); n != 0 {
+			t.Errorf("new session has %d subscriptions of the one that ended", n)
+		}
+	})
 	t.Run("will asked for", func(t *testing.T) {
 		t.Parallel()
 		mh := enginetest.NewMultiHarness(t, 1, nil)
@@ -217,12 +281,12 @@ func TestDisconnectExpiryAppliedLater(t *testing.T) {
 	})
 }
 
-// TestRecordedDisconnectSurvivesLostEnd: a failover to a standby that
+// TestLostSessionEndKeepsDisconnect: a failover to a standby that
 // had not received the transaction recording a session's end brings the
 // row back as it was before: owned by this broker, with the will and the
 // expiry from CONNECT. The orphan sweep then ends it from the row, and
 // must still apply what the DISCONNECT changed.
-func TestRecordedDisconnectSurvivesLostEnd(t *testing.T) {
+func TestLostSessionEndKeepsDisconnect(t *testing.T) {
 	t.Parallel()
 	setExpiry := func(seconds uint32) func(*packets.Packet) {
 		return func(p *packets.Packet) {
@@ -254,59 +318,81 @@ func TestRecordedDisconnectSurvivesLostEnd(t *testing.T) {
 			disconnect: []func(*packets.Packet){func(p *packets.Packet) { p.ReasonCode = 0x04 }},
 			wantWill:   "offline", wantExpiry: 3600},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ctx := context.Background()
-			mh := enginetest.NewMultiHarness(t, 1, nil)
-			pod := mh.Pods[0]
-			c := pod.Connect(t, "leaver", append([]func(*packets.Packet){withRetainedWill("leaver/state")}, tc.connect...)...)
-			if _, err := mh.Pool.Exec(ctx,
-				`CREATE TABLE sessions_before_end AS SELECT * FROM sessions WHERE client_id='leaver'`); err != nil {
-				t.Fatalf("save row: %v", err)
-			}
-			c.Disconnect(t, tc.disconnect...)
-			deadline := time.Now().Add(5 * time.Second)
-			for {
-				if s := snapshotSession(t, mh, "leaver"); !s.exists || s.brokerID == nil {
-					break
+		for _, reconnect := range []bool{false, true} {
+			name := tc.name
+			if reconnect {
+				// A CONNECT that finds its row connected publishes no will.
+				if tc.wantWill != "" {
+					continue
 				}
-				if time.Now().After(deadline) {
-					t.Fatal("session end not recorded after DISCONNECT")
+				name += "+connect"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				ctx := context.Background()
+				mh := enginetest.NewMultiHarness(t, 1, nil)
+				pod := mh.Pods[0]
+				c := pod.Connect(t, "leaver", append([]func(*packets.Packet){withRetainedWill("leaver/state")}, tc.connect...)...)
+				if _, err := mh.Pool.Exec(ctx,
+					`CREATE TABLE sessions_before_end AS SELECT * FROM sessions WHERE client_id='leaver'`); err != nil {
+					t.Fatalf("save row: %v", err)
 				}
-				time.Sleep(10 * time.Millisecond)
-			}
+				c.Disconnect(t, tc.disconnect...)
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					if s := snapshotSession(t, mh, "leaver"); !s.exists || s.brokerID == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("session end not recorded after DISCONNECT")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
 
-			if _, err := mh.Pool.Exec(ctx, `DELETE FROM sessions WHERE client_id='leaver'`); err != nil {
-				t.Fatalf("drop ended row: %v", err)
-			}
-			if _, err := mh.Pool.Exec(ctx, `DELETE FROM retained WHERE topic='leaver/state'`); err != nil {
-				t.Fatalf("drop will: %v", err)
-			}
-			if _, err := mh.Pool.Exec(ctx, `INSERT INTO sessions SELECT * FROM sessions_before_end`); err != nil {
-				t.Fatalf("restore row: %v", err)
-			}
-			if _, err := mh.Pool.Exec(ctx,
-				`UPDATE sessions SET last_seen = now() - interval '1 hour' WHERE client_id='leaver'`); err != nil {
-				t.Fatalf("backdate: %v", err)
-			}
-			if s := snapshotSession(t, mh, "leaver"); s.brokerID == nil || s.willTopic == nil {
-				t.Fatalf("row not back as it was: %+v", s)
-			}
+				if _, err := mh.Pool.Exec(ctx, `DELETE FROM sessions WHERE client_id='leaver'`); err != nil {
+					t.Fatalf("drop ended row: %v", err)
+				}
+				if _, err := mh.Pool.Exec(ctx, `DELETE FROM retained WHERE topic='leaver/state'`); err != nil {
+					t.Fatalf("drop will: %v", err)
+				}
+				if _, err := mh.Pool.Exec(ctx, `INSERT INTO sessions SELECT * FROM sessions_before_end`); err != nil {
+					t.Fatalf("restore row: %v", err)
+				}
+				if _, err := mh.Pool.Exec(ctx,
+					`UPDATE sessions SET last_seen = now() - interval '1 hour' WHERE client_id='leaver'`); err != nil {
+					t.Fatalf("backdate: %v", err)
+				}
+				if s := snapshotSession(t, mh, "leaver"); s.brokerID == nil || s.willTopic == nil {
+					t.Fatalf("row not back as it was: %+v", s)
+				}
 
-			if err := pod.Engine.EndOrphanedSessionsForTest(ctx); err != nil {
-				t.Fatalf("sweep: %v", err)
-			}
+				if reconnect {
+					again := pod.Connect(t, "leaver", tc.connect...)
+					defer again.Close()
+					if again.SessionPresent == tc.wantGone {
+						t.Errorf("Session Present %v, want gone: %v", again.SessionPresent, tc.wantGone)
+					}
+					if got := retainedPayload(t, mh, "leaver/state"); got != tc.wantWill {
+						t.Errorf("retained will payload %q, want %q", got, tc.wantWill)
+					}
+					return
+				}
 
-			s := snapshotSession(t, mh, "leaver")
-			if s.exists == tc.wantGone || s.brokerID != nil || s.willTopic != nil {
-				t.Errorf("session after the sweep (want gone: %v): %+v", tc.wantGone, s)
-			}
-			if tc.wantExpiry != 0 && !near(s.expiresIn, tc.wantExpiry, 30) {
-				t.Errorf("want the session to expire in ~%vs, got %v", tc.wantExpiry, deref(s.expiresIn))
-			}
-			if got := retainedPayload(t, mh, "leaver/state"); got != tc.wantWill {
-				t.Errorf("retained will payload %q, want %q", got, tc.wantWill)
-			}
-		})
+				if err := pod.Engine.EndOrphanedSessionsForTest(ctx); err != nil {
+					t.Fatalf("sweep: %v", err)
+				}
+
+				s := snapshotSession(t, mh, "leaver")
+				if s.exists == tc.wantGone || s.brokerID != nil || s.willTopic != nil {
+					t.Errorf("session after the sweep (want gone: %v): %+v", tc.wantGone, s)
+				}
+				if tc.wantExpiry != 0 && !near(s.expiresIn, tc.wantExpiry, 30) {
+					t.Errorf("want the session to expire in ~%vs, got %v", tc.wantExpiry, deref(s.expiresIn))
+				}
+				if got := retainedPayload(t, mh, "leaver/state"); got != tc.wantWill {
+					t.Errorf("retained will payload %q, want %q", got, tc.wantWill)
+				}
+			})
+		}
 	}
 }

@@ -32,7 +32,8 @@ of it: a broker that cannot take its own lock back within 20 s exits,
 so a Postgres outage longer than that restarts every broker Pod.
 Neither figure is configurable.
 
-A client that sends DISCONNECT discards its will, and a v5 client may
+A client that sends DISCONNECT discards its will (a v5 client only
+with reason code 0x00; 0x04 asks for the will), and a v5 client may
 change its Session Expiry Interval there. The broker writes both to
 Postgres when it records the end of the session. If Postgres is
 unreachable at that moment, the broker keeps what the client asked for

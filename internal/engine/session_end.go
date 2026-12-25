@@ -409,20 +409,10 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 		if c, ok := e.ConnFor(r.clientID); ok && c.sessionToken == r.token {
 			continue
 		}
-		end := sessionEndFromRow(self, r)
-		if remembered, ok := e.rememberedEndOf(r.clientID, r.token); ok {
-			if remembered.recordedAt.IsZero() {
-				continue
-			}
-			// The row is back as it was before its end was recorded.
-			if remembered.end.WillDiscarded {
-				end.Will = nil
-			}
-			if remembered.end.ExpiryChanged {
-				end.Expiry = remembered.end.after(time.Since(remembered.closedAt)).Expiry
-			}
+		if remembered, ok := e.rememberedEndOf(r.clientID, r.token); ok && remembered.recordedAt.IsZero() {
+			continue
 		}
-		ended, err := e.endSession(ctx, end)
+		ended, err := e.endSessionFromRow(ctx, self, r)
 		if err != nil {
 			e.logger.Warn("end orphaned session", "client", r.clientID, "err", err)
 			continue
@@ -432,6 +422,23 @@ func (e *Engine) endOrphanedSessions(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// endSessionFromRow ends a session this broker owns but holds no
+// connection for. A row whose end this broker remembers recording is
+// back as it was before (a failover lost the transaction), so what the
+// DISCONNECT changed is applied to it again.
+func (e *Engine) endSessionFromRow(ctx context.Context, self uuid.UUID, r sessionRow) (bool, error) {
+	end := sessionEndFromRow(self, r)
+	if remembered, ok := e.rememberedEndOf(r.clientID, r.token); ok {
+		if remembered.end.WillDiscarded {
+			end.Will = nil
+		}
+		if remembered.end.ExpiryChanged {
+			end.Expiry = remembered.end.after(time.Since(remembered.closedAt)).Expiry
+		}
+	}
+	return e.endSession(ctx, end)
 }
 
 // rememberedEnd is the end of a client's last connection to this broker,
@@ -528,20 +535,43 @@ func (e *Engine) recordFailedEnds(ctx context.Context) {
 	}
 }
 
-// recordEndBeforeConnect records the end of clientID's last connection
-// here, if that is still to do, so that the CONNECT that follows judges
-// a row that says how the client left.
-func (e *Engine) recordEndBeforeConnect(ctx context.Context, clientID string) {
+// recordEndBeforeConnect makes the row say how clientID's last connection
+// here ended, so that the CONNECT that follows judges that and not the
+// row as it was at the last CONNECT. An error means the row may still
+// not say it: taking it over then would resume a session the client
+// ended, and put it out of reach of a later retry.
+func (e *Engine) recordEndBeforeConnect(ctx context.Context, clientID string) error {
 	e.endsMu.Lock()
-	r := e.ends[clientID]
-	var pending rememberedEnd
-	if r != nil && r.recordedAt.IsZero() {
-		pending = *r
+	var remembered rememberedEnd
+	if r := e.ends[clientID]; r != nil {
+		remembered = *r
 	}
 	e.endsMu.Unlock()
-	if pending.end.ClientID != "" {
-		_ = e.recordRememberedEnd(ctx, pending)
+	switch {
+	case remembered.end.ClientID == "":
+		return nil
+	case remembered.recordedAt.IsZero():
+		return e.recordRememberedEnd(ctx, remembered)
 	}
+	ctx, cancel := context.WithTimeout(ctx, retryEndTimeout)
+	defer cancel()
+	rows, err := e.pool.Query(ctx, `
+		SELECT `+sessionRowColumns+` FROM sessions
+		 WHERE client_id=$1 AND session_token=$2 AND broker_id=$3
+	`, clientID, remembered.end.Token, remembered.end.Owner)
+	if err != nil {
+		return err
+	}
+	sessions, err := scanSessionRows(rows)
+	if err != nil {
+		return err
+	}
+	for _, r := range sessions {
+		if _, err := e.endSessionFromRow(ctx, remembered.end.Owner, r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *Engine) recordRememberedEnd(ctx context.Context, r rememberedEnd) error {
