@@ -439,25 +439,32 @@ func TestPublishTagsDeliveriesWithTheSessionsGeneration(t *testing.T) {
 	c.Subscribe(t, "gen/tag/#", 1)
 	pub.Publish(t, "gen/tag/live", []byte("l"), 1, false)
 
-	rows, err := mh.Pool.Query(context.Background(), `
-		SELECT m.topic, d.session_generation IS NOT DISTINCT FROM s.generation
-		  FROM deliveries d
-		  JOIN messages m ON m.id = d.message_id
-		  JOIN sessions s ON s.client_id = d.client_id
-		 WHERE d.client_id=$1`, id)
-	if err != nil {
-		t.Fatal(err)
-	}
 	type tagged struct {
 		Topic   string
 		Current bool
 	}
-	got, err := pgx.CollectRows(rows, pgx.RowToStructByPos[tagged])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("%d deliveries queued, want the retained replay and the live publish: %+v", len(got), got)
+	// The retained replay is queued after the SUBACK.
+	var got []tagged
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		rows, err := mh.Pool.Query(context.Background(), `
+			SELECT m.topic, d.session_generation IS NOT DISTINCT FROM s.generation
+			  FROM deliveries d
+			  JOIN messages m ON m.id = d.message_id
+			  JOIN sessions s ON s.client_id = d.client_id
+			 WHERE d.client_id=$1`, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = pgx.CollectRows(rows, pgx.RowToStructByPos[tagged])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d deliveries queued, want the retained replay and the live publish: %+v", len(got), got)
+		}
 	}
 	for _, d := range got {
 		if !d.Current {
