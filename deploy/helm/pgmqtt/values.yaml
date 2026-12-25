@@ -223,6 +223,21 @@ networkPolicy:
   ingress:
     from: []
   egress:
+    ## Peers the broker may reach on port 53 for DNS. Empty allows any
+    ## destination on that port.
+    dns:
+      - namespaceSelector: {}
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+    # Example for NodeLocal DNSCache, which most network plugins do not
+    # match by pod selector: its own address and, with kube-proxy in
+    # iptables mode, the kube-dns Service address.
+    # dns:
+    #   - ipBlock:
+    #       cidr: 169.254.20.10/32
+    #   - ipBlock:
+    #       cidr: 10.96.0.10/32
     ## Must match the port in the database URL.
     postgresPort: 5432
     ## Peers the broker may reach on postgresPort. Empty allows any
@@ -248,6 +263,19 @@ networkPolicy:
     # kubernetesAPI:
     #   - ipBlock:
     #       cidr: 10.0.0.1/32
+    ## Whole egress rules, added after the chart's own.
+    extra: []
+    # Example: OpenShift's DNS listens on 5353.
+    # extra:
+    #   - to:
+    #       - namespaceSelector:
+    #           matchLabels:
+    #             kubernetes.io/metadata.name: openshift-dns
+    #     ports:
+    #       - protocol: UDP
+    #         port: 5353
+    #       - protocol: TCP
+    #         port: 5353
 
 ## helm test target. Spins up a mosquitto Pod that does a pub/sub round-trip
 ## against the broker. Requires a pre-existing credentials Secret — easiest
