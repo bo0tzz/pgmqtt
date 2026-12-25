@@ -447,6 +447,7 @@
         "maxConnections": { "type": "integer", "minimum": 0 },
         "maxInboundMsgsPerSec": { "type": "integer", "minimum": 0 },
         "maxPacketSize": { "type": "integer", "minimum": 0, "maximum": 268435455 },
+        "maxFilterLevels": { "type": "integer", "minimum": 0 },
         "maxConnectsPerIPPerSec": { "type": "integer", "minimum": 0 },
         "maxAuthFailuresPerIPPerMin": { "type": "integer", "minimum": 0 }
       }

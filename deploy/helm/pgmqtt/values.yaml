@@ -597,3 +597,6 @@ limits:
   ## typical IoT/telemetry payloads with headroom for v5 properties.
   ## Maximum 268435455; the broker refuses to start on anything larger.
   maxPacketSize: 16777216
+  ## Most levels a SUBSCRIBE topic filter may have; a filter with more is
+  ## refused in the SUBACK. 0 means no cap.
+  maxFilterLevels: 128

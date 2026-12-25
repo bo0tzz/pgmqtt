@@ -386,6 +386,9 @@ renders() {
     refuses packet-size-over-max 'maxPacketSize' \
         --set database.url='postgres://x/y' \
         --set limits.maxPacketSize=268435456
+    refuses filter-levels-negative 'maxFilterLevels' \
+        --set database.url='postgres://x/y' \
+        --set limits.maxFilterLevels=-1
     refuses no-listeners 'are both false' \
         --set database.url='postgres://x/y' \
         --set listeners.tcp.enabled=false \

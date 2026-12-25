@@ -112,6 +112,14 @@ func (c *Conn) handleSubscribe(ctx context.Context, pk *packets.Packet) error {
 			codes = append(codes, subackTopicFilterInvalid)
 			continue
 		}
+		if max := c.eng.maxFilterLevels; max > 0 && strings.Count(filter, "/")+1 > max {
+			if c.protocol == mqttwire.ProtocolMQTT5 {
+				codes = append(codes, subackTopicFilterInvalid)
+			} else {
+				codes = append(codes, subackUnspec)
+			}
+			continue
+		}
 		opts := subscriptionOpts{
 			QoS:               f.Qos,
 			NoLocal:           f.NoLocal,
