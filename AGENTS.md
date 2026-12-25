@@ -305,6 +305,37 @@ Don't shorten the grace below the deadline, and don't "repair" a reap
 after the fact instead of preventing it: a will that was published
 can't be recalled.
 
+### Discarding a session's state without a new generation
+
+`mqtt_publish` takes no lock on the session it queues for, and
+`deliveries` has no foreign key to `sessions`. So a publish that matched
+a session's subscription can commit its delivery after that session was
+discarded, and the next session on the same client id used to receive
+it: with publishers running, every Clean Start and every expiry left
+such rows behind (measured 2026-12-24).
+
+What prevents it is `sessions.generation`. A publish copies it into
+`deliveries.session_generation`, and the sender takes a delivery only if
+that equals the row's generation now (or is NULL: rows from before the
+column, and what a broker of the previous version queues). The rules:
+
+- Whatever deletes a session's subscriptions and keeps its row gives the
+  row a new generation in the same transaction, first. In the engine
+  that is `deleteSessionState`; the janitor's `expireSessions` does it
+  for a row it keeps for its will. A row that is deleted needs nothing:
+  a new row gets a new value.
+- Readers compare with the `sessions` row in their own statement
+  (`staleSQL`), never with a value kept in the `Conn`.
+- SUBSCRIBE locks its session row and checks its token before it stores
+  anything. Without that a subscription can commit in the middle of a
+  discard and outlive it, and what was queued for it meanwhile is
+  dropped as stale: a message lost after a SUBACK.
+
+A migration that alters both `sessions` and `deliveries` does so in two
+files, one table each. A publish holds its lock on `sessions` while it
+waits for one on `deliveries`, so one transaction altering both
+deadlocks with the publishes that are under way.
+
 ### Janitor tick interval changes break paho
 
 `PGMQTT_JANITOR_INTERVAL_MS` controls how often the janitor sweeps. One

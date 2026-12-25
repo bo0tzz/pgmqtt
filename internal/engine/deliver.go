@@ -139,6 +139,40 @@ func (e *Engine) Deliver(ctx context.Context, messageID int64) error {
 	return nil
 }
 
+// staleSQL is true of a delivery d that was queued for an earlier session
+// on its client id than the one in the sessions row sess: the session's
+// state was discarded (deleteSessionState) while the publish that queued
+// d was under way. Such a row is never sent.
+//
+// The generation is compared with the row, in the statement that reads
+// the deliveries, and never with a copy kept in the Conn: a copy can be
+// older than the row (two CONNECTs racing for one client id), and the
+// connection would then be sent nothing at all.
+//
+// Not stale: a row with no generation, which was queued before the column
+// existed or by a broker of the previous version, and a row whose client
+// has no sessions row. The second must still reach the statements that
+// are fenced on the session token, which is what closes a connection
+// whose row is gone.
+const staleSQL = `COALESCE(d.session_generation <> sess.generation, false)`
+
+// deleteStaleDeliveries deletes what was queued for earlier sessions on
+// this client id. Nothing would send those rows, but they would count
+// against the queue cap and keep their messages from being swept. It
+// compares with the row, so it is right whichever connection runs it. A
+// publish that was under way can still commit such a row afterwards; the
+// next one to run this (the session's end, or its next connection) takes
+// it.
+func (c *Conn) deleteStaleDeliveries(ctx context.Context) {
+	if _, err := c.eng.pool.Exec(ctx, deleteStaleDeliveriesSQL, c.clientID); err != nil {
+		c.eng.logger.Warn("delete deliveries of earlier sessions", "client", c.clientID, "err", err)
+	}
+}
+
+const deleteStaleDeliveriesSQL = `
+	DELETE FROM deliveries d USING sessions sess
+	 WHERE d.client_id = $1 AND sess.client_id = d.client_id AND ` + staleSQL
+
 // queuedDelivery is one state=0 deliveries row with its message.
 type queuedDelivery struct {
 	id                int64
@@ -170,6 +204,7 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 		       COALESCE(sm.retain_as_published, false) AS retain_as_published
 		  FROM deliveries d
 		  JOIN messages m ON m.id = d.message_id
+		  LEFT JOIN sessions sess ON sess.client_id = d.client_id
 		  LEFT JOIN LATERAL (
 		    SELECT array_agg(sub.subscription_id ORDER BY sub.subscription_id)
 		             FILTER (WHERE sub.subscription_id IS NOT NULL) AS sub_ids,
@@ -181,6 +216,7 @@ func (c *Conn) drainBatch(ctx context.Context) (int, error) {
 		 WHERE d.client_id = $1
 		   AND d.state = 0
 		   AND ($2 OR d.qos = 0)
+		   AND NOT `+staleSQL+`
 		 ORDER BY d.id
 		 LIMIT $3
 	`, c.clientID, canQoS1, drainBatchSize)
@@ -498,6 +534,7 @@ func (c *Conn) resumeInflight(ctx context.Context) error {
 		       COALESCE(sm.retain_as_published, false) AS retain_as_published
 		  FROM deliveries d
 		  JOIN messages m ON m.id = d.message_id
+		  LEFT JOIN sessions sess ON sess.client_id = d.client_id
 		  LEFT JOIN LATERAL (
 		    SELECT array_agg(sub.subscription_id ORDER BY sub.subscription_id)
 		             FILTER (WHERE sub.subscription_id IS NOT NULL) AS sub_ids,
@@ -509,6 +546,7 @@ func (c *Conn) resumeInflight(ctx context.Context) error {
 		 WHERE d.client_id = $1
 		   AND d.state IN (1, 2)
 		   AND d.packet_id IS NOT NULL
+		   AND NOT `+staleSQL+`
 		 ORDER BY d.id
 	`, c.clientID)
 	if err != nil {

@@ -329,6 +329,7 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 	c.eng.wg.Add(1)
 	go func() {
 		defer c.eng.wg.Done()
+		c.deleteStaleDeliveries(ctx)
 		c.runSender(ctx)
 	}()
 	c.KickDrain()
@@ -617,11 +618,20 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 
 // deleteSessionState deletes what a session owns and keeps its row, for a
 // new session that starts on the same row.
+//
+// The row gets a new generation first. A publish reads the generation
+// together with the subscriptions, so it sees either the old one with
+// them or the new one without them, and a delivery it commits after this
+// has run carries the old one: the sender does not take it (staleSQL).
+// First, because the UPDATE locks the row for the rest of the
+// transaction, which keeps a SUBSCRIBE of this session from committing
+// in the middle of it.
 func deleteSessionState(ctx context.Context, tx pgx.Tx, clientID string) error {
 	// inbound_qos2 too: a stale row there would swallow a QoS 2 PUBLISH of
 	// the new session that reuses the packet id (ON CONFLICT DO NOTHING in
 	// publishTx).
 	for _, q := range []string{
+		`UPDATE sessions SET generation = nextval('session_generation_seq') WHERE client_id=$1`,
 		`DELETE FROM subscriptions WHERE client_id=$1`,
 		`DELETE FROM deliveries WHERE client_id=$1`,
 		`DELETE FROM inbound_qos2 WHERE client_id=$1`,
