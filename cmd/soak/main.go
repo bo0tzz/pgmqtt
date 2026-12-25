@@ -827,9 +827,6 @@ func (sc *subConn) write(pk *packets.Packet) error {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	sc.lastWrite = time.Now()
-	if pk.FixedHeader.Type == packets.Pingreq && sc.pingSent.IsZero() {
-		sc.pingSent = sc.lastWrite
-	}
 	return err
 }
 
@@ -862,6 +859,10 @@ func (sc *subConn) keepAlive(ctx context.Context, probe <-chan struct{}, done <-
 		sc.mu.Lock()
 		idle := time.Since(sc.lastWrite) >= pingAfterIdle
 		overdue := !sc.pingSent.IsZero() && time.Since(sc.pingSent) >= pingTimeout
+		// Before the write: the PINGRESP can be read before it returns.
+		if idle && !overdue && sc.pingSent.IsZero() {
+			sc.pingSent = time.Now()
+		}
 		sc.mu.Unlock()
 		if overdue {
 			sc.closeFor(fmt.Sprintf("no PINGRESP for %s", pingTimeout))
