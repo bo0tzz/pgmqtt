@@ -1,0 +1,8 @@
+networkPolicy:
+  enabled: true
+  egress:
+    dns:
+      - ipBlock:
+          cidr: 169.254.20.10/32
+      - ipBlock:
+          cidr: 10.96.0.10/32

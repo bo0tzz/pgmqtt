@@ -50,16 +50,27 @@ spec:
     {{- end }}
   egress:
     # DNS — required so the pgxpool can resolve the postgres Service host.
-    - to:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
+    # An empty peer list renders no `to`, which allows any destination on
+    # port 53. A missing key is not an empty list: `helm upgrade
+    # --reuse-values` from a chart without the key must keep the peer
+    # that chart had.
+    - ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
+      {{- if kindIs "invalid" .Values.networkPolicy.egress.dns }}
+      to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      {{- else }}
+      {{- with .Values.networkPolicy.egress.dns }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}
     # Postgres. With no peers configured the rule has no `to`, which allows
     # any destination on the Postgres port: the chart cannot know where the
     # database lives, and leaving the rule out cuts the broker off from it.
@@ -101,4 +112,7 @@ spec:
           port: 443
         - protocol: TCP
           port: 6443
+    {{- with .Values.networkPolicy.egress.extra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- end }}

@@ -29,18 +29,27 @@ docker run --rm -d --name "$PG_NAME" \
   postgres:18-alpine >/dev/null
 
 echo "==> waiting for postgres"
+# -h 127.0.0.1: the image's init server listens on the Unix socket only,
+# so over TCP only the real server answers.
+pg_ready=0
 for _ in $(seq 1 60); do
-  if docker exec "$PG_NAME" pg_isready -U pgmqtt >/dev/null 2>&1; then
+  if docker exec "$PG_NAME" pg_isready -h 127.0.0.1 -U pgmqtt -d pgmqtt >/dev/null 2>&1; then
+    pg_ready=1
     break
   fi
   sleep 1
 done
+if [ "$pg_ready" -ne 1 ]; then
+  echo "smoke.sh: postgres is not ready after 60 s" >&2
+  exit 1
+fi
 
 echo "==> building pgmqttd"
 go build -o "$ROOT/pgmqttd" ./cmd/pgmqttd
 
 echo "==> launching broker (will run migrations)"
 PGMQTT_DATABASE_URL="$DB_URL" PGMQTT_TCP_ADDR=127.0.0.1:11883 PGMQTT_WS_ADDR=127.0.0.1:18083 \
+  PGMQTT_METRICS_ADDR= \
   "$ROOT/pgmqttd" >"$ROOT/.smoke-broker.log" 2>&1 &
 BROKER_PID=$!
 

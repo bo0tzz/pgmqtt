@@ -213,18 +213,20 @@
         "enabled": { "type": "boolean" },
         "ingress": {
           "type": "object",
-          "additionalProperties": true,
+          "additionalProperties": false,
           "properties": {
             "from": { "type": "array", "items": { "type": "object" } }
           }
         },
         "egress": {
           "type": "object",
-          "additionalProperties": true,
+          "additionalProperties": false,
           "properties": {
+            "dns": { "type": "array", "items": { "type": "object" } },
             "postgresPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
             "postgres": { "type": "array", "items": { "type": "object" } },
-            "kubernetesAPI": { "type": "array", "items": { "type": "object" } }
+            "kubernetesAPI": { "type": "array", "items": { "type": "object" } },
+            "extra": { "type": "array", "items": { "type": "object" } }
           }
         }
       }

@@ -202,11 +202,17 @@ t2_paho_setup() {
         -c log_min_duration_statement=100 \
         -c log_lock_waits=on \
         -c log_autovacuum_min_duration=0 >/dev/null
-    # Wait for postgres ready.
+    # -h 127.0.0.1: the image's init server listens on the Unix socket
+    # only, so over TCP only the real server answers.
+    local pg_ready=0
     for _ in $(seq 1 30); do
-        if docker exec "$T2_PG_NAME" pg_isready -U pgmqtt >/dev/null 2>&1; then break; fi
+        if docker exec "$T2_PG_NAME" pg_isready -h 127.0.0.1 -U pgmqtt -d pgmqtt >/dev/null 2>&1; then pg_ready=1; break; fi
         sleep 1
     done
+    if [ "$pg_ready" -ne 1 ]; then
+        echo "validate.sh: postgres in container $T2_PG_NAME is not ready after 30 s" >&2
+        return 1
+    fi
     go build -o "$T2_BIN" ./cmd/pgmqttd
     PGMQTT_DATABASE_URL="postgres://pgmqtt:pgmqtt@127.0.0.1:$T2_PG_PORT/pgmqtt?sslmode=disable" \
     PGMQTT_TCP_ADDR="127.0.0.1:$T2_BROKER_PORT" \

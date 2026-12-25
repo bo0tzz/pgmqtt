@@ -40,7 +40,7 @@ jobs:
 
       - uses: azure/setup-helm@v5
         with:
-          version: latest
+          version: v4.3.3
 
       - name: derive chart version from tag
         id: ver

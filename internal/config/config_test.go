@@ -258,3 +258,101 @@ func TestMaxFilterLevelsRejectsBadValues(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowAnonymous(t *testing.T) {
+	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+	for value, want := range map[string]bool{"": false, "false": false, "true": true} {
+		t.Setenv("PGMQTT_ALLOW_ANONYMOUS", value)
+		c, err := FromEnv()
+		if err != nil {
+			t.Fatalf("%q: %v", value, err)
+		}
+		if c.AllowAnonymous != want {
+			t.Errorf("%q: AllowAnonymous = %v, want %v", value, c.AllowAnonymous, want)
+		}
+	}
+}
+
+func TestAllowAnonymousRejectsOtherSpellings(t *testing.T) {
+	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+	for _, value := range []string{"1", "0", "TRUE", "True", "t", "yes", "false ", "no"} {
+		t.Setenv("PGMQTT_ALLOW_ANONYMOUS", value)
+		_, err := FromEnv()
+		if err == nil {
+			t.Errorf("%q was accepted", value)
+			continue
+		}
+		for _, part := range []string{"PGMQTT_ALLOW_ANONYMOUS", `"true"`, `"false"`} {
+			if !strings.Contains(err.Error(), part) {
+				t.Errorf("%q: error %q does not mention %s", value, err, part)
+			}
+		}
+	}
+}
+
+func TestIntegerLimitsAtTheirBounds(t *testing.T) {
+	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+	t.Setenv("PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT", "2147483647")
+	t.Setenv("PGMQTT_KEEPALIVE_MAX_SEC", "65535")
+	t.Setenv("PGMQTT_PG_STATEMENT_TIMEOUT_MS", "2147483647")
+	t.Setenv("PGMQTT_JANITOR_INTERVAL_MS", "2147483647")
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	if c.MaxQueuedDeliveriesPerClient != 2147483647 {
+		t.Errorf("MaxQueuedDeliveriesPerClient = %d", c.MaxQueuedDeliveriesPerClient)
+	}
+	if want := 65535 * time.Second; c.V5KeepaliveMax != want {
+		t.Errorf("V5KeepaliveMax = %v, want %v", c.V5KeepaliveMax, want)
+	}
+	if want := 2147483647 * time.Millisecond; c.PGStatementTimeout != want {
+		t.Errorf("PGStatementTimeout = %v, want %v", c.PGStatementTimeout, want)
+	}
+	if want := 2147483647 * time.Millisecond; c.JanitorInterval != want {
+		t.Errorf("JanitorInterval = %v, want %v", c.JanitorInterval, want)
+	}
+}
+
+func TestIntegerLimitsRejectTooLarge(t *testing.T) {
+	for _, tc := range []struct{ key, value, bound string }{
+		{"PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT", "2147483648", "2147483647"},
+		{"PGMQTT_KEEPALIVE_MAX_SEC", "65536", "65535"},
+		// These three wrap when multiplied into a time.Duration: to a
+		// negative value, and to under a millisecond.
+		{"PGMQTT_KEEPALIVE_MAX_SEC", "9223372036854775807", "65535"},
+		{"PGMQTT_PG_STATEMENT_TIMEOUT_MS", "18446744073710", "2147483647"},
+		{"PGMQTT_JANITOR_INTERVAL_MS", "18446744073710", "2147483647"},
+		{"PGMQTT_PG_STATEMENT_TIMEOUT_MS", "2147483648", "2147483647"},
+		{"PGMQTT_JANITOR_INTERVAL_MS", "2147483648", "2147483647"},
+	} {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+			t.Setenv(tc.key, tc.value)
+			_, err := FromEnv()
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			for _, part := range []string{tc.key, "too large", tc.bound} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error %q does not mention %q", err, part)
+				}
+			}
+		})
+	}
+}
+
+func TestDurationLowerBoundsStillHold(t *testing.T) {
+	for key, value := range map[string]string{
+		"PGMQTT_KEEPALIVE_MAX_SEC":       "0",
+		"PGMQTT_PG_STATEMENT_TIMEOUT_MS": "-1",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv("PGMQTT_DATABASE_URL", "postgres://x")
+			t.Setenv(key, value)
+			if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("%s=%s: got %v", key, value, err)
+			}
+		})
+	}
+}

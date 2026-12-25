@@ -46,7 +46,7 @@ spec:
               mountPath: /var/lib/postgresql/data
           readinessProbe:
             exec:
-              command: [pg_isready, -U, pgmqtt]
+              command: [pg_isready, -h, 127.0.0.1, -U, pgmqtt, -d, pgmqtt]
             periodSeconds: 2
       volumes:
         - name: data

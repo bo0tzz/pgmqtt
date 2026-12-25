@@ -161,12 +161,12 @@ Most knobs have sensible defaults. The ones you may want to set:
 | `PGMQTT_DATABASE_URL` | (required) | Postgres connection URL |
 | `PGMQTT_TCP_ADDR` | `:1883` | MQTT-over-TCP listener |
 | `PGMQTT_WS_ADDR` | `:8083` | MQTT-over-WS listener |
-| `PGMQTT_METRICS_ADDR` | `:9090` | Prometheus `/metrics` |
+| `PGMQTT_METRICS_ADDR` | `:9090` | Prometheus `/metrics` and the health endpoints. The broker exits if it cannot listen here; empty turns them off |
 | `PGMQTT_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `PGMQTT_LOG_FORMAT` | `text` | `text` or `json` |
 | `PGMQTT_BCRYPT_COST` | `10` | Auth bcrypt cost (4–31) |
 | `PGMQTT_MAX_CONNECTIONS` | `5000` | Per-Pod connection cap. Past it, new connections are closed without a CONNACK, so clients retry |
-| `PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT` | `10000` | Undelivered messages one client may have queued, counted separately for QoS 0 and QoS 1/2. A client over either is disconnected with reason 0x97 |
+| `PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT` | `10000` | Undelivered messages one client may have queued, counted separately for QoS 0 and QoS 1/2. A client over either is disconnected with reason 0x97. At most 2147483647 |
 | `PGMQTT_MAX_FILTER_LEVELS` | `128` | Most levels a SUBSCRIBE topic filter may have. A filter with more is refused in the SUBACK (0x8F on MQTT 5, 0x80 on 3.1.1); 0 means no cap |
 | `PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC` | `5` | Connects per source address; 0 turns it off. See the proxy note above |
 | `PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN` | `30` | Failed logins per source address before it is locked out for 60 s; 0 turns it off |
@@ -177,6 +177,22 @@ Most knobs have sensible defaults. The ones you may want to set:
 
 The full list is in `internal/config/config.go`; chart values are
 documented inline in `deploy/helm/pgmqtt/values.yaml`.
+
+### NetworkPolicy
+
+`networkPolicy.enabled=true` restricts the broker Pods. Egress is set
+per destination under `networkPolicy.egress`:
+
+| Value | Allows | Default |
+| - | - | - |
+| `dns` | Port 53 to these peers | Pods labelled `k8s-app: kube-dns`; an empty list allows any destination |
+| `postgres`, `postgresPort` | The Postgres port to these peers | Any destination on 5432 |
+| `kubernetesAPI` | TCP 443 and 6443 to these peers | API server Pods by label, and all of `kube-system` |
+| `extra` | Whole egress rules of your own | None |
+
+Most network plugins do not match host-network Pods by selector. With
+NodeLocal DNSCache, or an API server on the host network, set `dns` or
+`kubernetesAPI` to an `ipBlock`.
 
 ## Upgrading
 
@@ -245,7 +261,8 @@ make validate TIER=tier3 PAHO=...   # adds a kind cluster: multi-broker Paho, he
 ```
 
 `PAHO` is a checkout of
-[paho.mqtt.testing](https://github.com/eclipse/paho.mqtt.testing).
+[paho.mqtt.testing](https://github.com/eclipse-paho/paho.mqtt.testing);
+`scripts/fetch-paho.sh <dir>` fetches the commit CI runs.
 Every tier needs Docker and fails without it. Timings and what each
 tier catches are in
 [`scripts/validate-timings.md`](scripts/validate-timings.md).
