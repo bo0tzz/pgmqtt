@@ -60,7 +60,7 @@ OUT=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help)
-            sed -n '2,41p' "$0"; exit 0 ;;
+            sed -n '2,38p' "$0"; exit 0 ;;
         --cluster)   CLUSTER="$2"; shift 2 ;;
         --namespace) NS="$2"; shift 2 ;;
         --duration)  DURATION="$2"; shift 2 ;;

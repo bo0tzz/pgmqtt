@@ -50,7 +50,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
         --duration) DURATION="$2"; shift 2 ;;
         --rate)     RATE="$2"; shift 2 ;;
         --pubs)     PUBS="$2"; shift 2 ;;
