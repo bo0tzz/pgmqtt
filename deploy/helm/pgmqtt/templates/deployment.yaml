@@ -1,3 +1,138 @@
+{{/*
+The env vars the chart sets, as a YAML list. PGMQTT_DATABASE_URL is left
+out when extraEnv sets it, so that database.url is not required then.
+*/}}
+{{- define "pgmqtt.chartEnv" -}}
+{{- $extraNames := list -}}
+{{- range .Values.extraEnv -}}
+{{- $extraNames = append $extraNames .name -}}
+{{- end -}}
+- name: POD_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.name
+- name: POD_NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
+- name: PGMQTT_LEADER_ELECTION_ID
+  value: {{ include "pgmqtt.leaderElectionID" . | quote }}
+{{- if not (has "PGMQTT_DATABASE_URL" $extraNames) }}
+- name: PGMQTT_DATABASE_URL
+  {{- if .Values.database.existingSecret }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.database.existingSecret | quote }}
+      key: {{ .Values.database.existingSecretKey | quote }}
+  {{- else }}
+  value: {{ required "database.url is required when database.existingSecret is empty" .Values.database.url | quote }}
+  {{- end }}
+{{- end }}
+- name: PGMQTT_TCP_ADDR
+  value: {{ if .Values.listeners.tcp.enabled }}":{{ .Values.listeners.tcp.port }}"{{ else }}""{{ end }}
+- name: PGMQTT_WS_ADDR
+  value: {{ if .Values.listeners.ws.enabled }}":{{ .Values.listeners.ws.port }}"{{ else }}""{{ end }}
+{{- with .Values.listeners.ws.allowedOrigins }}
+- name: PGMQTT_WS_ALLOWED_ORIGINS
+  value: {{ join "," . | quote }}
+{{- end }}
+- name: PGMQTT_SERVICE_HOST
+  value: {{ include "pgmqtt.serviceHost" . | quote }}
+{{- with .Values.operator.tls }}
+{{- if .host }}
+- name: PGMQTT_TLS_HOST
+  value: {{ .host | quote }}
+- name: PGMQTT_TLS_PORT
+  value: {{ int .port | quote }}
+- name: PGMQTT_WSS_PORT
+  value: {{ int .wssPort | quote }}
+{{- end }}
+{{- end }}
+{{- with .Values.operator.watchNamespaces }}
+- name: PGMQTT_WATCH_NAMESPACES
+  value: {{ join "," . | quote }}
+{{- end }}
+# 0 tells the operator not to advertise that listener in the
+# credentials Secrets it generates.
+- name: PGMQTT_SERVICE_PORT
+  value: {{ ternary .Values.listeners.tcp.port 0 .Values.listeners.tcp.enabled | int | quote }}
+- name: PGMQTT_SERVICE_WS_PORT
+  value: {{ ternary .Values.listeners.ws.port 0 .Values.listeners.ws.enabled | int | quote }}
+# Numeric env values pipe through `int` before quote because helm
+# / sprig render large integers (≥ 16M-ish) in Go's %v scientific
+# notation ("1.6777216e+07"), which the broker's strconv.Atoi
+# rejects. `int` forces decimal-integer rendering. Smaller knobs
+# (bcryptCost, replicaCount) don't trip the format threshold but
+# are cast for consistency.
+- name: PGMQTT_RECEIVE_MAXIMUM
+  value: {{ int .Values.v5.receiveMaximum | quote }}
+- name: PGMQTT_KEEPALIVE_MAX_SEC
+  value: {{ int .Values.v5.keepaliveMaxSec | quote }}
+- name: PGMQTT_BCRYPT_COST
+  value: {{ int .Values.operator.bcryptCost | quote }}
+- name: PGMQTT_JANITOR_INTERVAL_MS
+  value: {{ int .Values.janitor.intervalMs | quote }}
+- name: PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT
+  value: {{ int .Values.limits.maxQueuedDeliveriesPerClient | quote }}
+- name: PGMQTT_MAX_CONNECTIONS
+  value: {{ int .Values.limits.maxConnections | quote }}
+- name: PGMQTT_MAX_INBOUND_MSGS_PER_SEC
+  value: {{ int .Values.limits.maxInboundMsgsPerSec | quote }}
+- name: PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC
+  value: {{ int .Values.limits.maxConnectsPerIPPerSec | quote }}
+- name: PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN
+  value: {{ int .Values.limits.maxAuthFailuresPerIPPerMin | quote }}
+- name: PGMQTT_MAX_PACKET_SIZE
+  value: {{ int .Values.limits.maxPacketSize | quote }}
+- name: PGMQTT_MAX_FILTER_LEVELS
+  value: {{ int .Values.limits.maxFilterLevels | quote }}
+- name: PGMQTT_PG_STATEMENT_TIMEOUT_MS
+  value: {{ int .Values.database.statementTimeoutMs | quote }}
+- name: PGMQTT_LOG_FORMAT
+  value: {{ .Values.logging.format | quote }}
+{{- if .Values.auth.allowAnonymous }}
+- name: PGMQTT_ALLOW_ANONYMOUS
+  value: "true"
+{{- end }}
+- name: PGMQTT_METRICS_ADDR
+  value: {{ if include "pgmqtt.httpServerEnabled" . }}":{{ .Values.metrics.port }}"{{ else }}""{{ end }}
+{{- end -}}
+
+{{/*
+The broker container's env: the chart's variables without the ones
+extraEnv names, then extraEnv. The API server refuses a name that is
+listed twice under server-side apply. extraEnv comes last so that its
+values can use $(VAR) on the chart's variables and on its own earlier ones.
+*/}}
+{{- define "pgmqtt.containerEnv" -}}
+{{- $fixed := dict
+  "PGMQTT_TCP_ADDR" "the chart also renders it into the container's ports and probes; use listeners.tcp.enabled and listeners.tcp.port"
+  "PGMQTT_WS_ADDR" "the chart also renders it into the container's ports and probes; use listeners.ws.enabled and listeners.ws.port"
+  "PGMQTT_METRICS_ADDR" "the chart also renders it into the container's ports and probes; use metrics.port, metrics.enabled and probes.useHTTP"
+  "POD_NAME" "the chart takes it from the Pod's metadata"
+  "POD_NAMESPACE" "the chart takes it from the Pod's metadata"
+-}}
+{{- $extra := dict -}}
+{{- range .Values.extraEnv -}}
+{{- if .name -}}
+{{- if hasKey $fixed .name -}}
+{{- fail (printf "extraEnv cannot set %s: %s" .name (get $fixed .name)) -}}
+{{- end -}}
+{{- if hasKey $extra .name -}}
+{{- fail (printf "extraEnv lists %s twice: keep one entry" .name) -}}
+{{- end -}}
+{{- $_ := set $extra .name true -}}
+{{- end -}}
+{{- end -}}
+{{- $env := list -}}
+{{- range include "pgmqtt.chartEnv" . | fromYamlArray -}}
+{{- if not (hasKey $extra .name) -}}
+{{- $env = append $env . -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml (concat $env (.Values.extraEnv | default list)) -}}
+{{- end -}}
+
 {{- $tcp := .Values.listeners.tcp }}
 {{- $ws := .Values.listeners.ws }}
 {{- if not (or $tcp.enabled $ws.enabled) }}
@@ -82,96 +217,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           env:
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: PGMQTT_LEADER_ELECTION_ID
-              value: {{ include "pgmqtt.leaderElectionID" . | quote }}
-            - name: PGMQTT_DATABASE_URL
-              {{- if .Values.database.existingSecret }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.database.existingSecret | quote }}
-                  key: {{ .Values.database.existingSecretKey | quote }}
-              {{- else }}
-              value: {{ required "database.url is required when database.existingSecret is empty" .Values.database.url | quote }}
-              {{- end }}
-            - name: PGMQTT_TCP_ADDR
-              value: {{ if .Values.listeners.tcp.enabled }}":{{ .Values.listeners.tcp.port }}"{{ else }}""{{ end }}
-            - name: PGMQTT_WS_ADDR
-              value: {{ if .Values.listeners.ws.enabled }}":{{ .Values.listeners.ws.port }}"{{ else }}""{{ end }}
-            {{- with .Values.listeners.ws.allowedOrigins }}
-            - name: PGMQTT_WS_ALLOWED_ORIGINS
-              value: {{ join "," . | quote }}
-            {{- end }}
-            - name: PGMQTT_SERVICE_HOST
-              value: {{ include "pgmqtt.serviceHost" . | quote }}
-            {{- with .Values.operator.tls }}
-            {{- if .host }}
-            - name: PGMQTT_TLS_HOST
-              value: {{ .host | quote }}
-            - name: PGMQTT_TLS_PORT
-              value: {{ int .port | quote }}
-            - name: PGMQTT_WSS_PORT
-              value: {{ int .wssPort | quote }}
-            {{- end }}
-            {{- end }}
-            {{- with .Values.operator.watchNamespaces }}
-            - name: PGMQTT_WATCH_NAMESPACES
-              value: {{ join "," . | quote }}
-            {{- end }}
-            # 0 tells the operator not to advertise that listener in the
-            # credentials Secrets it generates.
-            - name: PGMQTT_SERVICE_PORT
-              value: {{ ternary .Values.listeners.tcp.port 0 .Values.listeners.tcp.enabled | int | quote }}
-            - name: PGMQTT_SERVICE_WS_PORT
-              value: {{ ternary .Values.listeners.ws.port 0 .Values.listeners.ws.enabled | int | quote }}
-            # Numeric env values pipe through `int` before quote because helm
-            # / sprig render large integers (≥ 16M-ish) in Go's %v scientific
-            # notation ("1.6777216e+07"), which the broker's strconv.Atoi
-            # rejects. `int` forces decimal-integer rendering. Smaller knobs
-            # (bcryptCost, replicaCount) don't trip the format threshold but
-            # are cast for consistency.
-            - name: PGMQTT_RECEIVE_MAXIMUM
-              value: {{ int .Values.v5.receiveMaximum | quote }}
-            - name: PGMQTT_KEEPALIVE_MAX_SEC
-              value: {{ int .Values.v5.keepaliveMaxSec | quote }}
-            - name: PGMQTT_BCRYPT_COST
-              value: {{ int .Values.operator.bcryptCost | quote }}
-            - name: PGMQTT_JANITOR_INTERVAL_MS
-              value: {{ int .Values.janitor.intervalMs | quote }}
-            - name: PGMQTT_MAX_QUEUED_DELIVERIES_PER_CLIENT
-              value: {{ int .Values.limits.maxQueuedDeliveriesPerClient | quote }}
-            - name: PGMQTT_MAX_CONNECTIONS
-              value: {{ int .Values.limits.maxConnections | quote }}
-            - name: PGMQTT_MAX_INBOUND_MSGS_PER_SEC
-              value: {{ int .Values.limits.maxInboundMsgsPerSec | quote }}
-            - name: PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC
-              value: {{ int .Values.limits.maxConnectsPerIPPerSec | quote }}
-            - name: PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN
-              value: {{ int .Values.limits.maxAuthFailuresPerIPPerMin | quote }}
-            - name: PGMQTT_MAX_PACKET_SIZE
-              value: {{ int .Values.limits.maxPacketSize | quote }}
-            - name: PGMQTT_MAX_FILTER_LEVELS
-              value: {{ int .Values.limits.maxFilterLevels | quote }}
-            - name: PGMQTT_PG_STATEMENT_TIMEOUT_MS
-              value: {{ int .Values.database.statementTimeoutMs | quote }}
-            - name: PGMQTT_LOG_FORMAT
-              value: {{ .Values.logging.format | quote }}
-            {{- if .Values.auth.allowAnonymous }}
-            - name: PGMQTT_ALLOW_ANONYMOUS
-              value: "true"
-            {{- end }}
-            {{- with .Values.extraEnv }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
-            - name: PGMQTT_METRICS_ADDR
-              value: {{ if include "pgmqtt.httpServerEnabled" . }}":{{ .Values.metrics.port }}"{{ else }}""{{ end }}
+            {{- include "pgmqtt.containerEnv" . | nindent 12 }}
           {{- with .Values.extraEnvFrom }}
           envFrom:
             {{- toYaml . | nindent 12 }}

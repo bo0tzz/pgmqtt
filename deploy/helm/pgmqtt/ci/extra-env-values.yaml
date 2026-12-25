@@ -1,0 +1,12 @@
+extraEnv:
+  - name: PGUSER
+    valueFrom:
+      secretKeyRef:
+        name: pgmqtt-db
+        key: username
+  - name: PGMQTT_DATABASE_URL
+    value: postgres://$(PGUSER)@db.$(POD_NAMESPACE).svc/pgmqtt
+  - name: PGMQTT_MAX_CONNECTIONS
+    value: "7"
+  - name: PGMQTT_LOG_LEVEL
+    value: debug

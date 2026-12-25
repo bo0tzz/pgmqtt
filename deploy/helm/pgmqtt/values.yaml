@@ -42,17 +42,16 @@ auth:
   ## Useful for test rigs and conformance suites that don't seed users.
   allowAnonymous: false
 
-## Extra env vars injected into the broker container. Use for ad-hoc tuning
-## or any PGMQTT_* knob the chart doesn't expose explicitly.
+## Extra env vars for the broker container. An entry replaces the chart's
+## variable of the same name; the listener and metrics addresses, POD_NAME
+## and POD_NAMESPACE cannot be set here.
 ##   extraEnv:
 ##     - name: PGMQTT_LOG_LEVEL
 ##       value: debug
 extraEnv: []
 
-## Bulk-load env from ConfigMaps/Secrets without enumerating each key in
-## extraEnv. Useful for sharing tuning blocks across installs or pulling
-## sensitive knobs from a Secret. Each entry follows the standard EnvFromSource
-## schema:
+## Env loaded in bulk from ConfigMaps/Secrets (standard EnvFromSource
+## entries). It cannot override a variable the chart sets: use extraEnv.
 ##   extraEnvFrom:
 ##     - secretRef:
 ##         name: pgmqtt-tuning
@@ -286,40 +285,6 @@ tests:
   enabled: true
   image: eclipse-mosquitto:2.0
   credentialsSecret: smoketest-mqtt-credentials
-
-## Optional in-cluster MQTT web client. We don't ship a UI we wrote ourselves;
-## this section deploys a third-party client (default: EMQX's MQTTX Web) as
-## an extra Deployment + Service. The UI is a static SPA that connects to
-## the broker via WebSocket from the user's browser — the user will have to
-## paste credentials they pull from the User CR's auto-generated Secret
-## (browsers can't read kube secrets).
-##
-## To enable:  helm install ... --set ui.enabled=true
-ui:
-  enabled: false
-  image:
-    # MQTTX Web — EMQX's open-source MQTT 5 browser client. Multi-arch
-    # (amd64 + arm64), ~53 MB, exposes port 80, pure static (no backend).
-    # Pinned for reproducibility; bump as new stable tags ship.
-    repository: emqx/mqttx-web
-    tag: v1.14.1
-    pullPolicy: IfNotPresent
-  containerPort: 80
-  service:
-    type: ClusterIP
-    port: 80
-  resources:
-    requests:
-      cpu: 25m
-      memory: 64Mi
-    limits:
-      memory: 256Mi
-  securityContext:
-    allowPrivilegeEscalation: false
-    readOnlyRootFilesystem: false  # nginx writes /var/cache; flip if running under restricted SCC.
-    capabilities:
-      drop:
-        - ALL
 
 ## Sized for typical homelab / small-cluster shapes (≤ ~1k conns across
 ## the default two replicas + few hundred msg/s). If you're driving
