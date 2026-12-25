@@ -19,6 +19,9 @@
 #   5. Captures broker logs at the end (all pods, full stream).
 #   6. Tears down the cluster but KEEPS the artefacts under /tmp/perf-bench-*.
 #
+# Exits with the soak's exit code, after the artefacts are collected: a
+# soak that failed (see scripts/soak-incluster.sh) fails the bench.
+#
 # Usage:
 #   scripts/perf-bench.sh
 #   scripts/perf-bench.sh --duration 10m --rate 300 --slow-ms 20
@@ -26,7 +29,8 @@
 # Artefacts (per run, under /tmp/perf-bench-<ts>/):
 #   metrics/<phase>.<pod>.txt   — /metrics snapshots
 #   logs/<pod>.log              — full pod stdout/stderr
-#   soak.json, soak.log         — cmd/soak's own report
+#   soak.json, soak.log         — cmd/soak's own report and log
+#   soak-incluster.log          — output of scripts/soak-incluster.sh
 #   summary.md                  — high-level findings (count of slow-stage
 #                                  events, top-N slowest, deltas)
 #
@@ -46,7 +50,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
         --duration) DURATION="$2"; shift 2 ;;
         --rate)     RATE="$2"; shift 2 ;;
         --pubs)     PUBS="$2"; shift 2 ;;
@@ -135,12 +139,12 @@ bash scripts/soak-incluster.sh \
     --cluster "$CLUSTER" --namespace "$NS" \
     --duration "$DURATION" --rate "$RATE" \
     --pubs "$PUBS" --subs "$SUBS" --inflight 25 --qos "$QOS" \
-    > "$OUTDIR/soak.log" 2>&1
+    --out "$OUTDIR/soak.json" \
+    > "$OUTDIR/soak-incluster.log" 2>&1
 SOAK_RC=$?
 set -e
 kill "$SAMPLER_PID" 2>/dev/null || true
 wait "$SAMPLER_PID" 2>/dev/null || true
-cp "$(ls -t /tmp/soak-incluster-*.json | head -1)" "$OUTDIR/soak.json" 2>/dev/null || true
 
 echo "==> final scrape"
 scrape "99-final"
@@ -158,3 +162,8 @@ echo "==> RESULTS at $OUTDIR"
 echo "    soak rc=$SOAK_RC"
 echo "    summary.md:"
 sed 's/^/    /' "$OUTDIR/summary.md"
+
+if [ "$SOAK_RC" -ne 0 ]; then
+    echo "perf-bench: FAIL: the soak exited with code $SOAK_RC (see $OUTDIR/soak-incluster.log)" >&2
+fi
+exit "$SOAK_RC"

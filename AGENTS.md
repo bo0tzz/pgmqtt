@@ -79,9 +79,9 @@ In CI:
   them.
 - `soak-weekly.yml` — Mondays 04:00 UTC, two jobs. `tier3` runs
   `validate.sh tier3` and is the only automated multi-broker conformance
-  run. `soak` runs a 60 s QoS 1 soak (fails on any loss or duplicate)
-  and a 30 min QoS 0 soak (fails under 95% delivery). A failure in
-  either job fails the run.
+  run. `soak` runs a 60 s QoS 1 soak and a 30 min QoS 0 soak. A
+  failure in either job fails the run. What fails a soak is in "What
+  fails a soak" below.
 
 There is no nightly workflow; tier 2 moved into `ci.yml`.
 
@@ -181,6 +181,44 @@ conformance and is what tier 3 runs. `scripts/paho-multi-broker.sh` is
 the old port-forward path, kept for debugging; nothing automated calls
 it, and the weekly workflow step that did failed every week behind
 `continue-on-error`.
+
+### What fails a soak
+
+`cmd/soak` decides, per sequence number, and prints `"verdict"` and
+`"failures"` in its JSON. `soak-incluster.sh` and `soak-harvest.sh` only
+check that the container exited 0 and the verdict is `"pass"`; they do
+not look at the counts, and a summary without a `verdict` key fails.
+
+A run fails on:
+
+- any acknowledged publish a subscriber did not get (QoS 1 and 2). The
+  publisher records what the broker acknowledged with a success reason
+  code; a publish that was written and never acknowledged is reported
+  as `sent_unacked` and not judged;
+- any duplicate that a reconnect or publisher resend does not explain,
+  at every QoS. A copy with DUP set on a resumed session is allowed at
+  QoS 1 (`redelivered`), and so is a second copy of something the
+  publisher wrote twice (`publisher_resends`);
+- a message no publisher of the run sent, and a delivery or SUBACK at
+  another QoS than the run asked for;
+- at QoS 0, a subscriber that got under 95% of what was published
+  (each subscriber, not the sum);
+- nothing published, or under 10% of rate × duration;
+- a subscriber that reconnected, in the in-cluster scripts: they pass
+  `-fail-on-reconnect`, because they inject no faults. Use
+  `--allow-reconnects` when you kill brokers during a run.
+
+When a QoS 1 or 2 run has been quiet for 10 s with publishes still
+outstanding, the rig makes every subscriber reconnect once. What arrives
+then is reported as `stranded`, the rest as `lost`. Both fail the run.
+Stranded means the broker had the message queued and did not send it
+until the client's next event; lost means it is gone. A drain that is
+still receiving after 5 min is reported as `incomplete`.
+
+Don't loosen these because a soak went red. A red soak on a healthy
+cluster is a broker finding. Don't go back to comparing counts either:
+`received == published × subscribers` fails a healthy broker when a
+PUBACK goes unread, and one loss plus one duplicate balance.
 
 ### Agent over-claiming completeness
 
@@ -292,6 +330,15 @@ and does not change the exit code; any other failure does, and adds a
 started slightly under a second after their last run, so a will could
 be just over 2 s late (9 of 200 tries, 2026-11-18). Job gating now
 allows half a tick of slack, and the test is hard again.
+
+The three v5-only entries are written `5:test_…` and excuse only the
+v5 test of that name. An entry that names no test fails the run.
+
+The suite is cloned at upstream HEAD, so the script also carries the
+test names it expects (`EXPECTED_TESTS`: 10 for v3.1.1, 27 for v5). A
+run fails when one of them is missing upstream, when a suite has no
+tests, when an `--only` name matches nothing, and when a test is
+skipped. A test upstream adds runs as a hard test.
 
 So the normal summary lines are `v311: 9/10 passing (+1 known-flaky)`
 and, for v5, anything from `23/27 passing (+4 known-flaky)` (typical

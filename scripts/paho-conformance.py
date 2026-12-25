@@ -10,6 +10,13 @@ The Paho driver scripts use getopt + unittest.main in a way that makes
 running individual tests with custom host/port awkward. This wrapper sets
 all the module-level globals the __main__ block would have set, then runs
 unittest.main on the requested test module.
+
+The suite is cloned at upstream HEAD, so the tests this script finds can
+change under it. It fails, whatever the tests themselves do, when:
+  - a suite has no tests, or lacks a test named in EXPECTED_TESTS;
+  - an --only or --known-flaky name is not a test of a suite it applies to;
+  - a test is skipped.
+A test upstream adds runs as a hard test and is reported as new.
 """
 from __future__ import annotations
 
@@ -20,6 +27,75 @@ import signal
 import socket
 import sys
 import unittest
+
+
+# What upstream had on 2026-10-31 (fdab9d2). A test that upstream renames
+# or removes would otherwise just leave the run, and "9/10 passing"
+# would become "8/9 passing". Update a list when upstream really changes.
+EXPECTED_TESTS = {
+    "311": frozenset({
+        "testBasic",
+        "test_dollar_topics",
+        "test_keepalive",
+        "test_offline_message_queueing",
+        "test_overlapping_subscriptions",
+        "test_redelivery_on_reconnect",
+        "test_retained_messages",
+        "test_subscribe_failure",
+        "test_unsubscribe",
+        "test_zero_length_clientid",
+    }),
+    "5": frozenset({
+        "test_assigned_clientid",
+        "test_basic",
+        "test_client_topic_alias",
+        "test_dollar_topics",
+        "test_flow_control1",
+        "test_flow_control2",
+        "test_keepalive",
+        "test_maximum_packet_size",
+        "test_offline_message_queueing",
+        "test_overlapping_subscriptions",
+        "test_payload_format",
+        "test_publication_expiry",
+        "test_redelivery_on_reconnect",
+        "test_request_response",
+        "test_retained_message",
+        "test_server_keep_alive",
+        "test_server_topic_alias",
+        "test_session_expiry",
+        "test_shared_subscriptions",
+        "test_subscribe_failure",
+        "test_subscribe_identifiers",
+        "test_subscribe_options",
+        "test_unsubscribe",
+        "test_user_properties",
+        "test_will_delay",
+        "test_will_message",
+        "test_zero_length_clientid",
+    }),
+}
+
+
+def _parse_known_flaky(spec: str) -> tuple[dict[str, set[str]], list[str]]:
+    """Returns the flaky names per suite, and the entries that name no test."""
+    flaky: dict[str, set[str]] = {v: set() for v in EXPECTED_TESTS}
+    stale = []
+    for entry in (e.strip() for e in spec.split(",")):
+        if not entry:
+            continue
+        version, sep, name = entry.partition(":")
+        if sep and version not in EXPECTED_TESTS:
+            stale.append(entry)
+            continue
+        suites = [version] if sep else [v for v in EXPECTED_TESTS if entry in EXPECTED_TESTS[v]]
+        name = name if sep else entry
+        if not suites or any(name not in EXPECTED_TESTS[v] for v in suites):
+            stale.append(entry)
+            continue
+        for v in suites:
+            flaky[v].add(name)
+    return flaky, stale
 
 
 def _import_module_from_path(path: str, name: str):
@@ -73,18 +149,23 @@ def main() -> int:
         default=(
             # Paho upstream `waitfor` typo (subscriber callback vs. publisher
             # callback).
-            "test_request_response,test_subscribe_options,"
+            "5:test_request_response,5:test_subscribe_options,"
             # Out-of-scope (no ACLs, no shared subs).
-            "test_subscribe_failure,test_shared_subscriptions"
+            "test_subscribe_failure,5:test_shared_subscriptions"
         ),
         help="comma-separated test names whose failure is reported as "
              "FAIL(known-flaky) and does not affect the exit code: tests "
              "for features pgmqtt lacks, and tests that are not reliable. "
+             "A name applies to every suite that has a test of that name; "
+             "'5:name' or '311:name' applies to one suite. "
              "AGENTS.md explains each entry. Override with "
              "--known-flaky '' to make every test hard.",
     )
     args = p.parse_args()
-    flaky = {t.strip() for t in args.known_flaky.split(",") if t.strip()}
+    flaky_by_version, stale_flaky = _parse_known_flaky(args.known_flaky)
+    if stale_flaky:
+        print(f"=== --known-flaky names no test: {', '.join(stale_flaky)} ===", flush=True)
+        return 1
 
     interop = os.path.join(args.paho, "interoperability")
     sys.path.insert(0, interop)
@@ -101,7 +182,10 @@ def main() -> int:
     def handler(_signum, _frame):
         raise TimeoutError("test exceeded per-test budget")
 
+    unmatched_only = set(args.only or [])
+
     for version in versions:
+        flaky = flaky_by_version[version]
         if version == "311":
             mod_path = os.path.join(interop, "client_test.py")
             ct = _import_module_from_path(mod_path, "client_test_v311")
@@ -111,12 +195,21 @@ def main() -> int:
             ct = _import_module_from_path(mod_path, "client_test_v5")
             _setup_v5(ct, args.host, args.port)
 
-        candidates = [m for m in dir(ct.Test) if m.startswith("test") and (
-            args.only is None or m in args.only
-        )]
-        candidates.sort()
+        discovered = sorted(m for m in dir(ct.Test) if m.startswith("test"))
+        candidates = [m for m in discovered if args.only is None or m in args.only]
+        unmatched_only -= set(candidates)
 
         print(f"\n=== Paho v{version} — {len(candidates)} tests ===", flush=True)
+        if not discovered:
+            print(f"=== v{version}: no tests found in {mod_path} ===", flush=True)
+            overall_pass = False
+        missing = sorted(EXPECTED_TESTS[version] - set(discovered))
+        if missing:
+            print(f"=== v{version}: expected tests not found upstream: {', '.join(missing)} ===", flush=True)
+            overall_pass = False
+        new = sorted(set(discovered) - EXPECTED_TESTS[version])
+        if new:
+            print(f"=== v{version}: new upstream tests, run as hard tests: {', '.join(new)} ===", flush=True)
         results = []
         for name in candidates:
             signal.signal(signal.SIGALRM, handler)
@@ -125,7 +218,10 @@ def main() -> int:
             runner = unittest.TextTestRunner(verbosity=0, stream=open(os.devnull, "w"))
             try:
                 r = runner.run(suite)
-                if r.wasSuccessful():
+                if r.testsRun == 0 or r.skipped:
+                    why = r.skipped[0][1][:160] if r.skipped else "no test ran"
+                    results.append((name, "SKIP", why))
+                elif r.wasSuccessful():
                     results.append((name, "PASS", ""))
                 else:
                     why = ""
@@ -162,6 +258,10 @@ def main() -> int:
         if hard_fails:
             print(f"=== v{version}: hard fails: {', '.join(hard_fails)} ===", flush=True)
             overall_pass = False
+
+    if unmatched_only:
+        print(f"\n=== --only names no test of the suites run: {', '.join(sorted(unmatched_only))} ===", flush=True)
+        overall_pass = False
 
     return 0 if overall_pass else 1
 

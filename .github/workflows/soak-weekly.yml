@@ -118,7 +118,8 @@ jobs:
 
       - name: in-cluster soak (60s × 1000 msg/s × QoS 1)
         # The script builds + side-loads the pgmqtt-soak image, runs the
-        # Pod, follows logs, and exits non-zero on lost/dups for QoS≥1.
+        # Pod, follows logs, and exits non-zero unless cmd/soak's verdict
+        # is "pass" (AGENTS.md, "What fails a soak").
         # This is the bug-class the kubectl port-forward path mis-reported.
         #
         # Rate is back at 1000 msg/s after a brief 500-msg/s stint that
