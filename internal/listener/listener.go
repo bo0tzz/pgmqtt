@@ -102,7 +102,7 @@ func (l *Listener) SetMetrics(m *metrics.Metrics) { l.mtx = m }
 // lock is held and the LISTEN is registered.
 func Start(parentCtx context.Context, url string, eng *engine.Engine, logger *slog.Logger) (*Listener, error) {
 	id := uuid.New()
-	conn, err := dialAndRegister(parentCtx, url, id)
+	conn, err := dialAndRegister(parentCtx, url, id, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,14 @@ func Start(parentCtx context.Context, url string, eng *engine.Engine, logger *sl
 // dialAndRegister opens a fresh pgx conn, takes the per-broker advisory lock
 // (using the supplied id), and registers all three LISTEN channels. Caller
 // owns the returned conn's lifetime. Used by Start and by reconnect.
-func dialAndRegister(ctx context.Context, url string, id uuid.UUID) (*pgx.Conn, error) {
+//
+// Between the lock and the LISTENs it records a new lock epoch, which is
+// how a janitor learns that this broker held its lock again. That write
+// failing does not fail the call: taking the lock needs no writable
+// Postgres, so a broker rides out a read-only or full primary, and it
+// must not exit at the deadline for want of the epoch instead. A broker
+// whose epoch did not move is judged by its lock alone.
+func dialAndRegister(ctx context.Context, url string, id uuid.UUID, logger *slog.Logger) (*pgx.Conn, error) {
 	cfg, err := pgx.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse config: %w", db.ScrubURLError(err, url))
@@ -151,6 +158,10 @@ func dialAndRegister(ctx context.Context, url string, id uuid.UUID) (*pgx.Conn, 
 	if err := acquireBrokerLock(ctx, conn, id); err != nil {
 		_ = conn.Close(ctx)
 		return nil, err
+	}
+	if err := recordLockEpoch(ctx, conn, id); err != nil {
+		logger.Warn("could not record the broker lock epoch; carrying on with the lock alone",
+			"broker", id, "err", err)
 	}
 
 	if _, err := conn.Exec(ctx, `LISTEN `+pubChannel(id)); err != nil {
@@ -304,7 +315,7 @@ func (l *Listener) reconnect(ctx context.Context) bool {
 		if dctx.Err() != nil {
 			return false
 		}
-		newConn, err := dialAndRegister(dctx, l.loadURL(), l.uuid)
+		newConn, err := dialAndRegister(dctx, l.loadURL(), l.uuid, l.logger)
 		if err == nil {
 			l.mu.Lock()
 			l.conn = newConn
@@ -427,6 +438,40 @@ func acquireBrokerLock(ctx context.Context, conn *pgx.Conn, id uuid.UUID) error 
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 	return nil
+}
+
+// lockEpochWriteTimeout bounds the epoch write inside Postgres. A Go
+// context would not do: pgx closes the connection when one expires
+// mid-query, and the lock would go with it.
+const lockEpochWriteTimeout = 5 * time.Second
+
+// recordLockEpoch gives id a new epoch in broker_locks. conn must hold
+// id's advisory lock: the janitor's last read of the epoch before a reap
+// is made under that lock, and is final only because no epoch is written
+// without it.
+//
+// The commit is asynchronous so that it cannot wait for a synchronous
+// standby that is gone, which is the state of a primary just after a
+// failover. An epoch lost in a crash or failover is harmless: that ended
+// every listener session, which restarts every janitor's clocks by itself.
+func recordLockEpoch(ctx context.Context, conn *pgx.Conn, id uuid.UUID) error {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx,
+		`SELECT set_config('synchronous_commit', 'off', true), set_config('statement_timeout', $1, true)`,
+		strconv.FormatInt(lockEpochWriteTimeout.Milliseconds(), 10)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO broker_locks(broker_id, epoch) VALUES ($1, nextval('broker_lock_epoch_seq'))
+		ON CONFLICT (broker_id) DO UPDATE SET epoch = EXCLUDED.epoch, taken_at = now()
+	`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func mergeParams(base, extra map[string]string) map[string]string {

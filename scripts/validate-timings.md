@@ -49,6 +49,10 @@ ran here. Those make the operator package the slowest in the suite
 expect `make test-race` and both totals to be longer by roughly that,
 here and in the tier 2 and tier 3 prefixes.
 
+The listener package has one test that runs in real time on the
+production reap grace, `TestDoubleOutageDoesNotReapLiveBroker` (32 s).
+Packages run side by side, so it adds less than that to the total.
+
 | Phase            | Local | CI     | What it runs                                           |
 |------------------|-------|--------|--------------------------------------------------------|
 | `go vet`         | ~1s   | 1–2m   | `go vet ./...`                                         |

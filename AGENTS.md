@@ -220,6 +220,20 @@ The rules now, in `internal/janitor` and `internal/listener`:
 - It counts that time only while its own lock was held without
   interruption, never judges anyone while its own lock is missing, and
   never judges itself.
+- A reap also needs the peer's lock epoch unchanged over the whole
+  grace. A broker writes a new epoch to `broker_locks` each time it takes
+  its lock. The janitor reads it with every check and restarts the
+  peer's clock when it differs, and reads it once more when it holds the
+  peer's lock for the reap. Without this, a broker that alone lost
+  Postgres twice, with a hold of a second or two between two checks, was
+  reaped inside its second deadline (found 2026-12-24).
+
+The epoch write is the only thing a broker writes to keep its lock, and
+it is allowed to fail: the broker logs it and carries on, and is then
+judged by its lock alone. Don't make it fatal or synchronous. Taking the
+lock back needs no writable Postgres, and a broker that rides out a
+read-only primary, or one waiting for a lost synchronous standby, would
+exit at the deadline instead.
 
 The price is latency. The janitor checks every 5 s, so a broker that
 really did die is reaped about 30–35 s after Postgres releases its
