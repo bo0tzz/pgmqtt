@@ -506,6 +506,117 @@ port_cases() {
         --set limits.maxQueuedDeliveriesPerClient=2147483648
 }
 
+# netpol_egress <name>: the policy's egress rules, without comment lines.
+netpol_egress() {
+    object "$1" NetworkPolicy pgmqtt | sed -n '/^  egress:$/,$p' | grep -v '^ *#'
+}
+
+# The DNS rule is the first egress rule, so it ends where the Postgres
+# rule's `- ports:` starts.
+netpol_dns_rule() {
+    netpol_egress "$1" | awk '/^    - /{n++} n==1'
+}
+
+netpol_cases() {
+    render netpol-pinned \
+        --set database.url='postgres://x/y' \
+        --set networkPolicy.enabled=true \
+        --set networkPolicy.egress.postgresPort=6432 \
+        --set 'networkPolicy.egress.postgres[0].podSelector.matchLabels.cnpg\.io/cluster=pg' \
+        --set 'networkPolicy.egress.kubernetesAPI[0].ipBlock.cidr=10.0.0.1/32'
+    has netpol-pinned 'cnpg.io/cluster: pg'
+    has netpol-pinned 'port: 6432'
+    has netpol-pinned 'cidr: 10.0.0.1/32'
+    lacks netpol-pinned 'component: apiserver'
+
+    # An upgrade with untouched values keeps the DNS rule it had.
+    render netpol-default \
+        --set database.url='postgres://x/y' \
+        --set networkPolicy.enabled=true
+    local want got
+    want='    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns'
+    got="$(netpol_dns_rule netpol-default)"
+    if [ "$got" != "$want" ]; then
+        echo "helm-check: render 'netpol-default': the default DNS rule changed:" >&2
+        echo "$got" >&2
+        return 1
+    fi
+
+    # What --reuse-values gives an upgrade from a chart without the key.
+    render netpol-dns-key-missing \
+        --set database.url='postgres://x/y' \
+        --set networkPolicy.enabled=true \
+        --set networkPolicy.egress.dns=null
+    got="$(netpol_dns_rule netpol-dns-key-missing)"
+    if [ "$got" != "$want" ]; then
+        echo "helm-check: render 'netpol-dns-key-missing': without the key the DNS rule must be the default one:" >&2
+        echo "$got" >&2
+        return 1
+    fi
+    [ "$(netpol_egress netpol-default | grep -c '^    - ')" -eq 3 ] || {
+        echo "helm-check: render 'netpol-default' must have exactly the chart's three egress rules" >&2
+        return 1
+    }
+
+    render netpol-dns-peers \
+        --set database.url='postgres://x/y' \
+        -f "$CHART/ci/netpol-dns-peers-values.yaml"
+    got="$(netpol_dns_rule netpol-dns-peers)"
+    for want in 'port: 53' 'cidr: 169.254.20.10/32' 'cidr: 10.96.0.10/32'; do
+        grep -qF -- "$want" <<< "$got" || {
+            echo "helm-check: render 'netpol-dns-peers': the DNS rule is missing: $want" >&2
+            return 1
+        }
+    done
+    lacks netpol-dns-peers 'k8s-app: kube-dns'
+
+    # No peers: the rule stays, without `to`, and allows any destination.
+    render netpol-dns-any \
+        --set database.url='postgres://x/y' \
+        --set networkPolicy.enabled=true \
+        --set-json 'networkPolicy.egress.dns=[]'
+    got="$(netpol_dns_rule netpol-dns-any)"
+    grep -qF 'port: 53' <<< "$got" || {
+        echo "helm-check: render 'netpol-dns-any' lost its DNS rule" >&2
+        return 1
+    }
+    if grep -qF 'to:' <<< "$got"; then
+        echo "helm-check: render 'netpol-dns-any': the DNS rule must have no 'to'" >&2
+        return 1
+    fi
+
+    render netpol-extra-egress \
+        --set database.url='postgres://x/y' \
+        -f "$CHART/ci/netpol-extra-egress-values.yaml"
+    has netpol-extra-egress 'kubernetes.io/metadata.name: openshift-dns'
+    has netpol-extra-egress 'port: 5353'
+    has netpol-extra-egress 'cidr: 192.0.2.7/32'
+    has netpol-extra-egress 'k8s-app: kube-dns'
+    [ "$(netpol_egress netpol-extra-egress | grep -c '^    - ')" -eq 5 ] || {
+        echo "helm-check: render 'netpol-extra-egress' must have the chart's three egress rules and the two extra ones" >&2
+        return 1
+    }
+
+    # A guessed key used to pass the schema and do nothing.
+    refuses netpol-unknown-egress-key "'dnsPeers'" \
+        --set database.url='postgres://x/y' \
+        --set networkPolicy.enabled=true \
+        --set 'networkPolicy.egress.dnsPeers[0].ipBlock.cidr=169.254.20.10/32'
+    refuses netpol-unknown-ingress-key "'to'" \
+        --set database.url='postgres://x/y' \
+        --set networkPolicy.enabled=true \
+        --set 'networkPolicy.ingress.to[0].ipBlock.cidr=10.0.0.0/8'
+}
+
 # What internal/db/dbtest takes for "set", so both read CI the same way.
 on() {
     [ -n "$1" ] && [ "$1" != 0 ] && [ "$1" != false ]
@@ -748,17 +859,7 @@ renders() {
     service_cases
     hpa_cases
     port_cases
-
-    render netpol-pinned \
-        --set database.url='postgres://x/y' \
-        --set networkPolicy.enabled=true \
-        --set networkPolicy.egress.postgresPort=6432 \
-        --set 'networkPolicy.egress.postgres[0].podSelector.matchLabels.cnpg\.io/cluster=pg' \
-        --set 'networkPolicy.egress.kubernetesAPI[0].ipBlock.cidr=10.0.0.1/32'
-    has netpol-pinned 'cnpg.io/cluster: pg'
-    has netpol-pinned 'port: 6432'
-    has netpol-pinned 'cidr: 10.0.0.1/32'
-    lacks netpol-pinned 'component: apiserver'
+    netpol_cases
 }
 
 case "${1:-all}" in
