@@ -131,6 +131,20 @@ func lockEpoch(t *testing.T, mh *enginetest.MultiHarness, broker uuid.UUID) int6
 	return epoch
 }
 
+// waitLockEpochPast waits for broker's epoch to move past last and returns
+// it. The listener takes its lock first and writes the epoch after.
+func waitLockEpochPast(t *testing.T, mh *enginetest.MultiHarness, broker uuid.UUID, last int64, within time.Duration) int64 {
+	t.Helper()
+	for deadline := time.Now().Add(within); ; time.Sleep(10 * time.Millisecond) {
+		if now := lockEpoch(t, mh, broker); now > last {
+			return now
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("broker %s: lock epoch did not move past %d within %s", broker, last, within)
+		}
+	}
+}
+
 // TestDoubleOutageDoesNotReapLiveBroker: broker 0 alone cannot reach
 // Postgres for 11 s, holds its lock again for two seconds between two of
 // broker 1's probes, and is cut off again. Broker 1 finds the lock free
@@ -205,9 +219,7 @@ func TestDoubleOutageDoesNotReapLiveBroker(t *testing.T) {
 	proxy.comeBack()
 	waitBrokerLockHeld(t, mh, cutOff, 4*time.Second)
 	t.Logf("t+%.1fs broker 0 holds its lock again", sinceStart())
-	if lockEpoch(t, mh, cutOff) == epochBefore {
-		t.Fatalf("broker 0 re-took its lock without a new lock epoch")
-	}
+	waitLockEpochPast(t, mh, cutOff, epochBefore, time.Second)
 	time.Sleep(time.Until(t0.Add(13 * time.Second)))
 	proxy.goDown()
 
@@ -267,17 +279,7 @@ func TestLockEpochMovesOnEveryLockTake(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		terminateListenerBackends(t, mh)
 		waitBrokerLockHeld(t, mh, l.BrokerID(), 5*time.Second)
-		// The epoch is written after the lock is taken.
-		var now int64
-		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			if now = lockEpoch(t, mh, l.BrokerID()); now != last || time.Now().After(deadline) {
-				break
-			}
-		}
-		if now <= last {
-			t.Fatalf("reconnect %d: lock epoch %d did not move past %d", i+1, now, last)
-		}
-		last = now
+		last = waitLockEpochPast(t, mh, l.BrokerID(), last, 5*time.Second)
 	}
 }
 
@@ -317,5 +319,48 @@ func TestReconnectSurvivesLockEpochWriteFailure(t *testing.T) {
 	}
 	if e := lockEpoch(t, mh, l.BrokerID()); e != 0 {
 		t.Errorf("setup: the epoch write was meant to fail, found epoch %d", e)
+	}
+}
+
+// TestStalledLockEpochWriteLeavesTimeToListen: a reconnect whose epoch
+// write hangs gives the write up while there is still time to register
+// its LISTENs. The write is bounded in Postgres, and by less than its
+// usual limit when the deadline is near; were it not, the deadline would
+// pass in the middle of it and the broker would exit holding its lock.
+func TestStalledLockEpochWriteLeavesTimeToListen(t *testing.T) {
+	var exits atomic.Int32
+	t.Cleanup(listener.SetOSExitForTest(func(int) { exits.Add(1) }))
+	t.Cleanup(listener.SetReconnectDeadlineForTest(3 * time.Second))
+	mh := enginetest.NewMultiHarness(t, 1, nil)
+	l, err := listener.Start(context.Background(), mh.URL, mh.Pods[0].Engine, newPodLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Stop)
+	before := lockEpoch(t, mh, l.BrokerID())
+
+	ctx := context.Background()
+	blocker, err := mh.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	if _, err := blocker.Exec(ctx,
+		`SELECT 1 FROM broker_locks WHERE broker_id = $1 FOR UPDATE`, l.BrokerID()); err != nil {
+		t.Fatal(err)
+	}
+
+	terminateListenerBackends(t, mh)
+	waitBrokerLockHeld(t, mh, l.BrokerID(), 2*time.Second)
+	// Past the deadline: a reconnect still stuck in the write has exited.
+	time.Sleep(3500 * time.Millisecond)
+	if n := exits.Load(); n != 0 {
+		t.Fatalf("listener gave up %d times behind a stalled lock epoch write", n)
+	}
+	if n := brokerLockHolders(t, mh, l.BrokerID()); n != 1 {
+		t.Fatalf("lock holders = %d, want 1", n)
+	}
+	if e := lockEpoch(t, mh, l.BrokerID()); e != before {
+		t.Fatalf("setup: the epoch write was meant to stall, found epoch %d after %d", e, before)
 	}
 }

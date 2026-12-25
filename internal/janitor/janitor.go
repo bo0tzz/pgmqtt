@@ -974,7 +974,11 @@ func (j *Janitor) reapBroker(ctx context.Context, brokerID uuid.UUID, freeFor ti
 	if err != nil {
 		return false, err
 	}
-	if _, err := conn.Exec(ctx, `DELETE FROM broker_locks WHERE broker_id = $1`, brokerID); err != nil {
+	// A session that could not be ended is retried on the next probe,
+	// which must still read this epoch or the broker gets a new grace.
+	if _, err := conn.Exec(ctx, `
+		DELETE FROM broker_locks WHERE broker_id = $1
+		   AND NOT EXISTS (SELECT 1 FROM sessions WHERE broker_id = $1)`, brokerID); err != nil {
 		// sweepBrokerLocks takes it later.
 		j.logger.Warn("could not delete a reaped broker's lock epoch", "broker", brokerID, "err", err)
 	}

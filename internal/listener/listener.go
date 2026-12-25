@@ -10,6 +10,7 @@ package listener
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -443,7 +444,14 @@ func acquireBrokerLock(ctx context.Context, conn *pgx.Conn, id uuid.UUID) error 
 // lockEpochWriteTimeout bounds the epoch write inside Postgres. A Go
 // context would not do: pgx closes the connection when one expires
 // mid-query, and the lock would go with it.
-const lockEpochWriteTimeout = 5 * time.Second
+//
+// listenReserve is what the write leaves of the caller's deadline for the
+// LISTENs that follow it. A reconnect that took the lock late must not
+// spend the rest of its deadline on a write it can do without.
+const (
+	lockEpochWriteTimeout = 5 * time.Second
+	listenReserve         = 2 * time.Second
+)
 
 // recordLockEpoch gives id a new epoch in broker_locks. conn must hold
 // id's advisory lock: the janitor's last read of the epoch before a reap
@@ -455,6 +463,13 @@ const lockEpochWriteTimeout = 5 * time.Second
 // failover. An epoch lost in a crash or failover is harmless: that ended
 // every listener session, which restarts every janitor's clocks by itself.
 func recordLockEpoch(ctx context.Context, conn *pgx.Conn, id uuid.UUID) error {
+	timeout := lockEpochWriteTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)-listenReserve)
+	}
+	if timeout < time.Millisecond {
+		return errors.New("too close to the deadline to try")
+	}
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return err
@@ -462,7 +477,7 @@ func recordLockEpoch(ctx context.Context, conn *pgx.Conn, id uuid.UUID) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx,
 		`SELECT set_config('synchronous_commit', 'off', true), set_config('statement_timeout', $1, true)`,
-		strconv.FormatInt(lockEpochWriteTimeout.Milliseconds(), 10)); err != nil {
+		strconv.FormatInt(timeout.Milliseconds(), 10)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
