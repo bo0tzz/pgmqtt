@@ -115,6 +115,40 @@ func TestPublishUnderWayAtCleanStartIsNotDelivered(t *testing.T) {
 	}
 }
 
+// TestStaleDeliveryDoesNotCountAgainstTheQueueCap: a delivery that commits
+// after the new session's sender has started stays until the connection
+// ends. With a cap of one it would fill the queue, and the next publish
+// would disconnect a subscriber that has nothing waiting.
+func TestStaleDeliveryDoesNotCountAgainstTheQueueCap(t *testing.T) {
+	t.Parallel()
+	mh := enginetest.NewMultiHarness(t, 1, nil)
+	mh.Pods[0].Engine.SetMaxQueuedDeliveriesForTest(1)
+	const id = "gen-cap"
+	old := mh.Pods[0].Connect(t, id, persistent)
+	old.Subscribe(t, "gencap/#", 1)
+	old.Disconnect(t)
+	waitAway(t, mh, id)
+
+	commit := heldPublish(t, mh, "gencap/old", 1)
+
+	fresh := mh.Pods[0].Connect(t, id, func(p *packets.Packet) {
+		p.Connect.Clean = true
+		p.Properties.SessionExpiryInterval = 3600
+		p.Properties.SessionExpiryIntervalFlag = true
+	})
+	defer fresh.Close()
+	fresh.Subscribe(t, "gencap/#", 1)
+	commit()
+	if n := staleDeliveries(t, mh, id, "gencap/old"); n != 1 {
+		t.Fatalf("setup: %d stale deliveries queued, want 1", n)
+	}
+
+	pub := mh.Pods[0].Connect(t, id+"-pub")
+	defer pub.Close()
+	pub.Publish(t, "gencap/new", []byte("new"), 1, false)
+	expectOnly(t, fresh, "gencap/new", 300*time.Millisecond)
+}
+
 // TestPublishUnderWayAtConnectOntoExpiredSessionIsNotDelivered is the same
 // for a session that CONNECT finds expired and replaces on its row.
 func TestPublishUnderWayAtConnectOntoExpiredSessionIsNotDelivered(t *testing.T) {

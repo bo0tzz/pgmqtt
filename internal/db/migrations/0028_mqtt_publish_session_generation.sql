@@ -59,6 +59,9 @@ BEGIN
                      WHERE d.client_id = w.client_id
                        AND d.state IN (0, 1, 2)
                        AND (d.qos > 0) = (w.deliver_qos > 0)
+                       -- Nothing sends a row of an earlier generation, so
+                       -- it must not hold a place in the queue either.
+                       AND (d.session_generation IS NULL OR d.session_generation = w.generation)
                      OFFSET (p_max_queued - 1) LIMIT 1
                 )) AS over_cap
           FROM wanted w
