@@ -370,7 +370,6 @@ quoting_cases() {
         --namespace 1234 \
         -f "$CHART/ci/yaml-typed-strings-values.yaml" \
         --set service.type=LoadBalancer \
-        --set ui.enabled=true \
         --set autoscaling.enabled=true \
         --set networkPolicy.enabled=true \
         --set serviceMonitor.enabled=true \
@@ -433,10 +432,6 @@ service_cases() {
     refuses service-externalname 'service' \
         --set database.url='postgres://x/y' \
         --set service.type=ExternalName
-    refuses ui-service-externalname 'ui' \
-        --set database.url='postgres://x/y' \
-        --set ui.enabled=true \
-        --set ui.service.type=ExternalName
 }
 
 hpa_cases() {
@@ -471,6 +466,60 @@ hpa_cases() {
         --set database.url='postgres://x/y' \
         --set autoscaling.enabled=true \
         --set autoscaling.targetMemoryUtilizationPercentage=0
+}
+
+# env_count <name> <variable>: how often the render sets it.
+env_count() {
+    grep -cE -- "^ +- name: $2\$" "$OUT/$1/rendered.yaml" || true
+}
+
+# Server-side apply refuses a container that lists one env name twice, so
+# an extraEnv entry replaces the chart's entry of that name.
+extra_env_cases() {
+    # No database.url: extraEnv builds the URL from a variable of its own
+    # and one of the chart's, which works only for variables listed earlier.
+    render extra-env -f "$CHART/ci/extra-env-values.yaml"
+    local var
+    for var in PGMQTT_DATABASE_URL PGMQTT_MAX_CONNECTIONS PGUSER PGMQTT_LOG_LEVEL POD_NAMESPACE; do
+        if [ "$(env_count extra-env "$var")" != 1 ]; then
+            echo "helm-check: render 'extra-env' sets $var $(env_count extra-env "$var") times, want 1" >&2
+            return 1
+        fi
+    done
+    has extra-env 'value: "7"'
+    lacks extra-env 'value: "5000"'
+    local order
+    order="$(grep -oE -- '- name: (POD_NAMESPACE|PGUSER|PGMQTT_DATABASE_URL)$' "$OUT/extra-env/rendered.yaml" | awk '{print $3}' | tr '\n' ' ')"
+    if [ "$order" != "POD_NAMESPACE PGUSER PGMQTT_DATABASE_URL " ]; then
+        echo "helm-check: render 'extra-env' lists the variables as '$order': PGMQTT_DATABASE_URL must come after the two it refers to" >&2
+        return 1
+    fi
+
+    refuses extra-env-tcp-addr 'extraEnv cannot set PGMQTT_TCP_ADDR' \
+        --set database.url='postgres://x/y' \
+        --set 'extraEnv[0].name=PGMQTT_TCP_ADDR' --set-string 'extraEnv[0].value=:1884'
+    refuses extra-env-ws-addr 'use listeners.ws.enabled and listeners.ws.port' \
+        --set database.url='postgres://x/y' \
+        --set 'extraEnv[0].name=PGMQTT_WS_ADDR' --set-string 'extraEnv[0].value='
+    refuses extra-env-metrics-addr 'extraEnv cannot set PGMQTT_METRICS_ADDR' \
+        --set database.url='postgres://x/y' \
+        --set 'extraEnv[0].name=PGMQTT_METRICS_ADDR' --set-string 'extraEnv[0].value=:9091'
+    refuses extra-env-pod-name 'extraEnv cannot set POD_NAME' \
+        --set database.url='postgres://x/y' \
+        --set 'extraEnv[0].name=POD_NAME' --set 'extraEnv[0].value=x'
+    refuses extra-env-pod-namespace 'extraEnv cannot set POD_NAMESPACE' \
+        --set database.url='postgres://x/y' \
+        --set 'extraEnv[0].name=POD_NAMESPACE' --set 'extraEnv[0].value=x'
+    refuses extra-env-twice 'extraEnv lists PGMQTT_LOG_LEVEL twice' \
+        --set database.url='postgres://x/y' \
+        --set 'extraEnv[0].name=PGMQTT_LOG_LEVEL' --set 'extraEnv[0].value=debug' \
+        --set 'extraEnv[1].name=PGMQTT_LOG_LEVEL' --set 'extraEnv[1].value=info'
+
+    # The chart no longer has a UI; the schema says so instead of an
+    # upgrade silently dropping it.
+    refuses ui-removed 'ui' \
+        --set database.url='postgres://x/y' \
+        --set ui.enabled=true
 }
 
 # Two container ports of one number make server-side apply refuse the
@@ -635,14 +684,14 @@ renders() {
     # Cluster-scoped names carry the namespace; the Lease name follows the
     # release.
     has overrides 'name: "mqtt:default"'
-    has overrides 'value: "mqtt-operator"'
+    has overrides 'value: mqtt-operator'
 
     # The Lease name has to stay a DNS label of at most 63 characters.
     local x53; x53="$(printf 'x%.0s' {1..53})"
     render long-name \
         --set database.url='postgres://x/y' \
         --set fullnameOverride="$x53-yyyyyyyyy"
-    has long-name "value: \"$x53-operator\""
+    has long-name "value: $x53-operator"
     # So does the metrics Service name: 63 characters with its suffix.
     service_has long-name "$x53-y-metrics" 'name: metrics'
     # And the helm test Pod's name, which is its hostname.
@@ -703,11 +752,10 @@ renders() {
         --set database.url='postgres://x/y' \
         --set tests.credentialsSecret=
 
-    # 3 replicas + UI on + tests off (operator-style install).
+    # 3 replicas + tests off (operator-style install).
     render multi \
         --set database.url='postgres://x/y' \
         --set replicaCount=3 \
-        --set ui.enabled=true \
         --set tests.enabled=false
 
     # External secret + bcrypt cost override (homelab-style install).
@@ -718,7 +766,6 @@ renders() {
     # Every optional resource on, so each template's labels get parsed.
     render everything \
         --set database.url='postgres://x/y' \
-        --set ui.enabled=true \
         --set metrics.enabled=true \
         --set serviceMonitor.enabled=true \
         --set grafana.dashboard.enabled=true \
@@ -729,9 +776,9 @@ renders() {
         --set operator.tls.host=mqtt.example.com \
         --set operator.tls.wssPort=8443 \
         --set 'operator.watchNamespaces={apps,home}'
-    has everything 'value: "mqtt.example.com"'
+    has everything 'value: mqtt.example.com'
     has everything 'value: "8443"'
-    has everything 'value: "apps,home"'
+    has everything 'value: apps,home'
     # The policy must let the broker reach its database with no peers set.
     has everything 'port: 5432'
     # The helm test Pod must not match the broker selectors (Service, PDB,
@@ -748,6 +795,7 @@ renders() {
     service_cases
     hpa_cases
     port_cases
+    extra_env_cases
 
     render netpol-pinned \
         --set database.url='postgres://x/y' \
