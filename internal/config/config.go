@@ -106,6 +106,12 @@ type Config struct {
 	// bound (256 MiB) which is rarely what operators want. Default 16 MiB.
 	MaxPacketSize int
 
+	// MaxFilterLevels caps the levels of a SUBSCRIBE topic filter; a filter
+	// over it is refused in the SUBACK. Matching a publish against a filter
+	// costs time in proportion to the levels the two share, and nothing
+	// limits how many subscriptions a client holds. 0 means no cap.
+	MaxFilterLevels int
+
 	// MetricsAddr is the bind address for the Prometheus /metrics endpoint.
 	// Empty disables metrics serving entirely.
 	MetricsAddr string
@@ -154,6 +160,13 @@ type Config struct {
 
 func FromEnv() (*Config, error) {
 	receiveMaximum := getenvInt("PGMQTT_RECEIVE_MAXIMUM", 100)
+	maxFilterLevels, err := getenvIntStrict("PGMQTT_MAX_FILTER_LEVELS", 128)
+	if err != nil {
+		return nil, err
+	}
+	if maxFilterLevels < 0 {
+		return nil, fmt.Errorf("PGMQTT_MAX_FILTER_LEVELS must be >= 0 (0 = no cap), got %d", maxFilterLevels)
+	}
 	c := &Config{
 		DatabaseURL: os.Getenv("PGMQTT_DATABASE_URL"),
 		TCPAddr:     getenv("PGMQTT_TCP_ADDR", ":1883"),
@@ -180,6 +193,7 @@ func FromEnv() (*Config, error) {
 		MaxConnectsPerIPPerSec:     getenvInt("PGMQTT_MAX_CONNECTS_PER_IP_PER_SEC", 5),
 		MaxAuthFailuresPerIPPerMin: getenvInt("PGMQTT_MAX_AUTH_FAILURES_PER_IP_PER_MIN", 30),
 		MaxPacketSize:                getenvInt("PGMQTT_MAX_PACKET_SIZE", 16*1024*1024),
+		MaxFilterLevels:              maxFilterLevels,
 		MetricsAddr:                  getenv("PGMQTT_METRICS_ADDR", ":9090"),
 		PGStatementTimeout:           time.Duration(getenvInt("PGMQTT_PG_STATEMENT_TIMEOUT_MS", 30000)) * time.Millisecond,
 		LogFormat:                    getenvDefaultEmpty("PGMQTT_LOG_FORMAT", "text"),
@@ -296,6 +310,20 @@ func splitTrimmed(s, sep string) []string {
 		return nil
 	}
 	return out
+}
+
+// getenvIntStrict is getenvInt for settings where running on the default
+// after a typo would be worse than not starting.
+func getenvIntStrict(key string, def int) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer, got %q", key, v)
+	}
+	return n, nil
 }
 
 func getenvInt(key string, def int) int {

@@ -228,3 +228,37 @@ func TestReceiveMaximumOutOfRangeIsRejected(t *testing.T) {
 		t.Errorf("PGMQTT_RECEIVE_MAXIMUM=65535: %v, %v", c, err)
 	}
 }
+
+func TestMaxFilterLevels(t *testing.T) {
+	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x/y")
+	c, err := FromEnv()
+	if err != nil || c.MaxFilterLevels != 128 {
+		t.Fatalf("unset: got %v, %v; want 128", c, err)
+	}
+	for v, want := range map[string]int{"": 128, "0": 0, "1": 1, "4096": 4096} {
+		t.Setenv("PGMQTT_MAX_FILTER_LEVELS", v)
+		c, err := FromEnv()
+		if err != nil {
+			t.Errorf("PGMQTT_MAX_FILTER_LEVELS=%q: %v", v, err)
+			continue
+		}
+		if c.MaxFilterLevels != want {
+			t.Errorf("PGMQTT_MAX_FILTER_LEVELS=%q: got %d want %d", v, c.MaxFilterLevels, want)
+		}
+	}
+}
+
+// A cap that silently fell back to its default, or to none, would only show
+// up as SUBSCRIBEs refused or not refused.
+func TestMaxFilterLevelsRejectsBadValues(t *testing.T) {
+	t.Setenv("PGMQTT_DATABASE_URL", "postgres://x/y")
+	for _, v := range []string{"-1", "abc", "1.28e+02", "128 ", "12x"} {
+		t.Setenv("PGMQTT_MAX_FILTER_LEVELS", v)
+		_, err := FromEnv()
+		if err == nil {
+			t.Errorf("PGMQTT_MAX_FILTER_LEVELS=%q accepted", v)
+		} else if !strings.Contains(err.Error(), "PGMQTT_MAX_FILTER_LEVELS") {
+			t.Errorf("PGMQTT_MAX_FILTER_LEVELS=%q: error does not name the variable: %v", v, err)
+		}
+	}
+}

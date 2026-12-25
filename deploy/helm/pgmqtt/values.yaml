@@ -597,3 +597,12 @@ limits:
   ## typical IoT/telemetry payloads with headroom for v5 properties.
   ## Maximum 268435455; the broker refuses to start on anything larger.
   maxPacketSize: 16777216
+  ## Most levels (the parts between "/") a SUBSCRIBE topic filter may
+  ## have. A filter with more is refused in the SUBACK (0x8F on MQTT 5,
+  ## 0x80 on 3.1.1) and not stored; the other filters of the packet are
+  ## handled as usual. Matching a publish against a filter costs time
+  ## in proportion to the levels they share, so without a cap one client
+  ## can make publishes to a deep topic slow with its own subscriptions.
+  ## PUBLISH and will topics are not capped. 0 means no cap; the broker
+  ## refuses to start on a negative value.
+  maxFilterLevels: 128

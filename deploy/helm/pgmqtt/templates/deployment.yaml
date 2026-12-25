@@ -145,6 +145,8 @@ spec:
               value: {{ int .Values.limits.maxAuthFailuresPerIPPerMin | quote }}
             - name: PGMQTT_MAX_PACKET_SIZE
               value: {{ int .Values.limits.maxPacketSize | quote }}
+            - name: PGMQTT_MAX_FILTER_LEVELS
+              value: {{ int .Values.limits.maxFilterLevels | quote }}
             - name: PGMQTT_PG_STATEMENT_TIMEOUT_MS
               value: {{ int .Values.database.statementTimeoutMs | quote }}
             - name: PGMQTT_LOG_FORMAT
