@@ -662,6 +662,9 @@ func (c *Conn) runSender(ctx context.Context) {
 			if c.carryOutClose() || c.closing.Load() {
 				return
 			}
+			if hold := c.eng.holdSender; hold != nil && hold(c.clientID) {
+				break
+			}
 			disposed, err := c.drainBatch(ctx)
 			if err != nil {
 				c.eng.logger.Warn("drain", "client", c.clientID, "err", err)
