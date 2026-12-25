@@ -193,6 +193,7 @@ func main() {
 			subs:       subLedgers,
 			probe:      probe,
 			poll:       drainPollInterval,
+			settle:     drainSettle,
 			quiescence: drainQuiescence,
 			maxWait:    drainMaxWait,
 		}
@@ -215,22 +216,23 @@ func main() {
 		achieved = math.Round(float64(v.Published)/publishTime.Seconds()*10) / 10
 	}
 	out := map[string]any{
-		"broker":         *broker,
-		"qos":            *qos,
-		"duration":       dur.String(),
-		"rate":           *rate,
-		"achieved_rate":  achieved,
-		"subs":           *subs,
-		"pubs":           *pubs,
-		"drain_seconds":  math.Round(drainTime.Seconds()),
-		"published":      v.Published,
-		"sent_unacked":   v.Unacked,
-		"sub_reports":    v.SubReports,
-		"total_lost":     v.TotalLost,
-		"total_stranded": v.TotalStranded,
-		"total_dups":     v.TotalDups,
-		"failures":       v.Failures,
-		"verdict":        v.Verdict,
+		"broker":            *broker,
+		"qos":               *qos,
+		"duration":          dur.String(),
+		"rate":              *rate,
+		"achieved_rate":     achieved,
+		"subs":              *subs,
+		"pubs":              *pubs,
+		"drain_seconds":     math.Round(drainTime.Seconds()),
+		"published":         v.Published,
+		"sent_unacked":      v.Unacked,
+		"sub_reports":       v.SubReports,
+		"total_lost":        v.TotalLost,
+		"total_outstanding": v.TotalOutstanding,
+		"total_stranded":    v.TotalStranded,
+		"total_dups":        v.TotalDups,
+		"failures":          v.Failures,
+		"verdict":           v.Verdict,
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
@@ -301,6 +303,7 @@ func heartbeat(ctx context.Context, ledgers []*pubLedger, subs []*subLedger, end
 
 const (
 	drainPollInterval = 1 * time.Second
+	drainSettle       = 2 * time.Second
 	drainQuiescence   = 10 * time.Second
 	drainMaxWait      = 5 * time.Minute
 )
@@ -309,8 +312,10 @@ const (
 // to get what is still on its way. It waits on evidence, not for a fixed
 // time: a fixed 30 s wait once failed healthy brokers on slow runners.
 //
-// At QoS 1 and 2 it ends as soon as every subscriber has every
-// acknowledged publish. Otherwise it ends when nothing has arrived for
+// At QoS 1 and 2 it ends once every subscriber has every acknowledged
+// publish and nothing more has arrived for `settle`, so that a copy too
+// many behind the last message is still seen. Otherwise it ends when
+// nothing has arrived for
 // `quiescence`, or at `maxWait` with messages still arriving, which the
 // verdict reports as incomplete and not as loss.
 //
@@ -325,6 +330,7 @@ type drainer struct {
 	subs       []*subLedger
 	probe      chan struct{}
 	poll       time.Duration
+	settle     time.Duration
 	quiescence time.Duration
 	maxWait    time.Duration
 }
@@ -361,7 +367,7 @@ func (d drainer) wait(ctx context.Context, deadline time.Time) drainEnd {
 	last := d.received()
 	lastChange := time.Now()
 	for {
-		if d.qos >= 1 && d.delivered() {
+		if d.qos >= 1 && time.Since(lastChange) >= d.settle && d.delivered() {
 			return drainDelivered
 		}
 		select {
@@ -502,13 +508,15 @@ func runPublisher(ctx context.Context, broker, clientID, user, pass, topic strin
 				}
 				pk.PacketID = pid
 			}
+			// Before the write: a subscriber can get the message before
+			// this goroutine runs again, and must find it in the ledger.
+			ledger.sent(seq)
 			if err := mqttwire.Write(c, pk); err != nil {
 				log.Printf("publish write (seq=%d): %v — reconnecting", seq, err)
 				_ = c.Close()
 				disconnected = true
 				continue
 			}
-			ledger.sent(seq)
 			ok := true
 			switch qos {
 			case 1:
@@ -732,6 +740,7 @@ func connectWithBackoff(ctx context.Context, broker, clientID, user, pass string
 
 const (
 	connectTimeout   = 5 * time.Second
+	writeTimeout     = 10 * time.Second
 	subscribeTimeout = 30 * time.Second
 	sessionExpiry    = 3600
 	keepAlive        = 60
@@ -761,17 +770,8 @@ func runSubscriber(ctx context.Context, broker, clientID, user, pass, topic stri
 			return
 		}
 		resumed := !first && sessionPresent
+		stats.connected(first, sessionPresent)
 		if !first {
-			stats.mu.Lock()
-			if !probed {
-				stats.reconnects++
-			}
-			if sessionPresent {
-				stats.resumes++
-			} else {
-				stats.sessionsLost++
-			}
-			stats.mu.Unlock()
 			log.Printf("subscriber %s: reconnected, session present=%v", clientID, sessionPresent)
 		}
 		sc := &subConn{c: c, r: r, clientID: clientID, lastWrite: time.Now()}
@@ -784,6 +784,7 @@ func runSubscriber(ctx context.Context, broker, clientID, user, pass, topic stri
 			}); err != nil {
 				log.Printf("subscriber %s subscribe: %v — reconnecting", clientID, err)
 				_ = c.Close()
+				stats.dropped()
 				continue
 			}
 		}
@@ -792,8 +793,11 @@ func runSubscriber(ctx context.Context, broker, clientID, user, pass, topic stri
 		if !probed {
 			probeNow = probe
 		}
-		if sc.pump(ctx, qos, resumed, pendingRel, stats, ready, probeNow) {
+		switch sc.pump(ctx, qos, resumed, pendingRel, stats, ready, probeNow) {
+		case closedByProbe:
 			probed = true
+		case connectionLost:
+			stats.dropped()
 		}
 	}
 }
@@ -803,6 +807,10 @@ type subConn struct {
 	r        *mqttwire.Reader
 	clientID string
 
+	writeMu sync.Mutex
+
+	// mu is never held across I/O, so closing the connection cannot wait
+	// behind a write the broker is not reading.
 	mu        sync.Mutex
 	lastWrite time.Time
 	pingSent  time.Time
@@ -811,9 +819,13 @@ type subConn struct {
 
 func (sc *subConn) write(pk *packets.Packet) error {
 	pk.ProtocolVersion = mqttwire.ProtocolMQTT5
+	sc.writeMu.Lock()
+	_ = sc.c.SetWriteDeadline(time.Now().Add(writeTimeout))
+	err := mqttwire.Write(sc.c, pk)
+	sc.writeMu.Unlock()
+
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	err := mqttwire.Write(sc.c, pk)
 	sc.lastWrite = time.Now()
 	if pk.FixedHeader.Type == packets.Pingreq && sc.pingSent.IsZero() {
 		sc.pingSent = sc.lastWrite
@@ -863,11 +875,18 @@ func (sc *subConn) keepAlive(ctx context.Context, probe <-chan struct{}, done <-
 
 const probeReason = "end-of-run check for stranded messages"
 
-// pump handles inbound packets for one connection's lifetime. It returns
-// when the connection drops (the caller reconnects) or ctx ends, and
-// reports whether it was the probe that closed it.
+type connEnd int
+
+const (
+	runEnded connEnd = iota
+	closedByProbe
+	connectionLost
+)
+
+// pump handles inbound packets for one connection's lifetime and says
+// why it ended.
 func (sc *subConn) pump(ctx context.Context, qos byte, resumed bool, pendingRel map[uint16]bool,
-	stats *subLedger, ready func(), probe <-chan struct{}) (probed bool) {
+	stats *subLedger, ready func(), probe <-chan struct{}) connEnd {
 	done := make(chan struct{})
 	defer close(done)
 	defer sc.c.Close()
@@ -881,12 +900,16 @@ func (sc *subConn) pump(ctx context.Context, qos byte, resumed bool, pendingRel 
 			sc.mu.Unlock()
 			switch {
 			case ctx.Err() != nil:
+				return runEnded
+			case why == probeReason:
+				log.Printf("subscriber %s: closed the connection (%s) — reconnecting", sc.clientID, why)
+				return closedByProbe
 			case why != "":
 				log.Printf("subscriber %s: closed the connection (%s) — reconnecting", sc.clientID, why)
 			default:
 				log.Printf("subscriber %s read: %v — reconnecting", sc.clientID, err)
 			}
-			return why == probeReason
+			return connectionLost
 		}
 		var reply *packets.Packet
 		switch pk.FixedHeader.Type {
@@ -930,12 +953,15 @@ func (sc *subConn) pump(ctx context.Context, qos byte, resumed bool, pendingRel 
 			reply = &packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubcomp}, PacketID: pk.PacketID}
 		case packets.Disconnect:
 			log.Printf("subscriber %s: server sent DISCONNECT 0x%02X — reconnecting", sc.clientID, pk.ReasonCode)
-			return false
+			return connectionLost
 		}
 		if reply != nil {
-			if err := sc.write(reply); err != nil && ctx.Err() == nil {
+			if err := sc.write(reply); err != nil {
+				if ctx.Err() != nil {
+					return runEnded
+				}
 				log.Printf("subscriber %s write: %v — reconnecting", sc.clientID, err)
-				return false
+				return connectionLost
 			}
 		}
 	}

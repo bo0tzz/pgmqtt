@@ -68,12 +68,20 @@ type pubRecord struct {
 type seqCount struct {
 	Fresh       uint16
 	Redelivered uint16
-	// AfterProbe: the first copy came only after the reconnect the rig
-	// forces when a drain goes quiet with publishes outstanding.
+	// Repeated counts redelivered copies beyond the first on one
+	// connection: a server resends a message once per resume.
+	Repeated uint16
+	// AfterProbe: the first copy came on a connection made after the
+	// reconnect the rig forces when a drain goes quiet with publishes
+	// outstanding.
 	AfterProbe bool
+
+	redeliveredOn int
 }
 
-func (c seqCount) copies() int64 { return int64(c.Fresh) + int64(c.Redelivered) }
+func (c seqCount) copies() int64 {
+	return int64(c.Fresh) + int64(c.Redelivered) + int64(c.Repeated)
+}
 
 type subLedger struct {
 	received atomic.Int64
@@ -86,11 +94,12 @@ type subLedger struct {
 	seen         [][]seqCount
 	unknown      int64
 	reconnects   int64
-	resumes      int64
 	sessionsLost int64
 	wrongQoS     int64
-	probing      bool
-	faults       []string
+	// conn numbers the subscriber's connections, from 1.
+	conn      int
+	probeConn int
+	faults    []string
 }
 
 func newSubLedger(wrote func(pubID uint16, seq int64) bool) *subLedger {
@@ -114,13 +123,34 @@ func (s *subLedger) record(pubID uint16, seq int64, redelivery bool) {
 	}
 	c := &s.seen[pubID][seq]
 	if c.copies() == 0 {
-		c.AfterProbe = s.probing
+		c.AfterProbe = s.probeConn > 0 && s.conn > s.probeConn
 	}
-	if redelivery {
-		c.Redelivered++
-	} else {
+	switch {
+	case !redelivery:
 		c.Fresh++
+	case c.redeliveredOn == s.conn:
+		c.Repeated++
+	default:
+		c.Redelivered++
+		c.redeliveredOn = s.conn
 	}
+}
+
+func (s *subLedger) connected(first, sessionPresent bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conn++
+	if !first && !sessionPresent {
+		s.sessionsLost++
+	}
+}
+
+// dropped records a connection lost for any reason but the end of the
+// run or the drain's probe, whether or not a reconnect succeeds.
+func (s *subLedger) dropped() {
+	s.mu.Lock()
+	s.reconnects++
+	s.mu.Unlock()
 }
 
 func (s *subLedger) recordUnknown() {
@@ -144,7 +174,7 @@ func (s *subLedger) hasFault() bool {
 
 func (s *subLedger) startProbe() {
 	s.mu.Lock()
-	s.probing = true
+	s.probeConn = s.conn
 	s.mu.Unlock()
 }
 
@@ -166,7 +196,6 @@ func (s *subLedger) snapshot() subRecord {
 		Seen:         make([][]seqCount, len(s.seen)),
 		Unknown:      s.unknown,
 		Reconnects:   s.reconnects,
-		Resumes:      s.resumes,
 		SessionsLost: s.sessionsLost,
 		WrongQoS:     s.wrongQoS,
 		Faults:       append([]string(nil), s.faults...),
@@ -182,7 +211,6 @@ type subRecord struct {
 	Seen         [][]seqCount
 	Unknown      int64
 	Reconnects   int64
-	Resumes      int64
 	SessionsLost int64
 	WrongQoS     int64
 	Faults       []string
@@ -201,7 +229,10 @@ func outstanding(p pubRecord, seen []seqCount) int64 {
 type subReport struct {
 	Received int64 `json:"received"`
 	// Lost counts acknowledged publishes this subscriber never got.
-	Lost int64 `json:"lost"`
+	// When the drain was cut off while messages still arrived, they
+	// are counted as Outstanding instead: nobody saw them lost.
+	Lost        int64 `json:"lost"`
+	Outstanding int64 `json:"outstanding"`
 	// Stranded counts acknowledged publishes that arrived only after
 	// the rig made the subscriber reconnect at the end of the run.
 	Stranded int64 `json:"stranded"`
@@ -212,7 +243,9 @@ type subReport struct {
 	Redelivered      int64 `json:"redelivered"`
 	PublisherResends int64 `json:"publisher_resends"`
 	// Unknown counts messages no publisher of this run sent.
-	Unknown      int64 `json:"unknown"`
+	Unknown int64 `json:"unknown"`
+	// Reconnects counts connections lost before the run ended, apart
+	// from the one the rig drops itself to look for stranded messages.
 	Reconnects   int64 `json:"reconnects"`
 	SessionsLost int64 `json:"sessions_lost"`
 	WrongQoS     int64 `json:"wrong_qos"`
@@ -235,14 +268,15 @@ type runRecord struct {
 }
 
 type verdict struct {
-	Published     int64       `json:"published"`
-	Unacked       int64       `json:"sent_unacked"`
-	SubReports    []subReport `json:"sub_reports"`
-	TotalLost     int64       `json:"total_lost"`
-	TotalStranded int64       `json:"total_stranded"`
-	TotalDups     int64       `json:"total_dups"`
-	Failures      []string    `json:"failures"`
-	Verdict       string      `json:"verdict"`
+	Published        int64       `json:"published"`
+	Unacked          int64       `json:"sent_unacked"`
+	SubReports       []subReport `json:"sub_reports"`
+	TotalLost        int64       `json:"total_lost"`
+	TotalOutstanding int64       `json:"total_outstanding"`
+	TotalStranded    int64       `json:"total_stranded"`
+	TotalDups        int64       `json:"total_dups"`
+	Failures         []string    `json:"failures"`
+	Verdict          string      `json:"verdict"`
 }
 
 func judge(run runRecord) verdict {
@@ -291,6 +325,7 @@ func judge(run runRecord) verdict {
 				}
 				sends := int64(p.Sends[seq])
 				fresh, redelivered := int64(c.Fresh), int64(c.Redelivered)
+				r.Dups += int64(c.Repeated)
 				if run.QoS == 2 {
 					// A QoS 2 receiver suppresses resends itself, so a
 					// redelivered copy that was counted is one too many.
@@ -303,11 +338,6 @@ func judge(run runRecord) verdict {
 					r.Dups += fresh - sends
 					fresh = sends
 				}
-				// A server resends an unacknowledged message once per resume.
-				if redelivered > s.Resumes {
-					r.Dups += redelivered - s.Resumes
-					redelivered = s.Resumes
-				}
 				r.PublisherResends += fresh - 1
 				r.Redelivered += redelivered
 			}
@@ -319,7 +349,11 @@ func judge(run runRecord) verdict {
 			}
 			r.Lost += outstanding(p, seen)
 		}
+		if run.Incomplete != "" {
+			r.Outstanding, r.Lost = r.Lost, 0
+		}
 		v.TotalLost += r.Lost
+		v.TotalOutstanding += r.Outstanding
 		v.TotalStranded += r.Stranded
 		v.TotalDups += r.Dups
 		v.SubReports[i] = r
@@ -347,10 +381,10 @@ func judge(run runRecord) verdict {
 		fail("published %d, under the floor of %d", v.Published, run.MinPublished)
 	}
 	if run.QoS >= 1 {
-		switch {
-		case run.Incomplete != "" && v.TotalLost > 0:
-			fail("incomplete: %d acknowledged publishes outstanding, %s", v.TotalLost, run.Incomplete)
-		case v.TotalLost > 0:
+		if v.TotalOutstanding > 0 {
+			fail("incomplete: %d acknowledged publishes outstanding, %s", v.TotalOutstanding, run.Incomplete)
+		}
+		if v.TotalLost > 0 {
 			fail("%d acknowledged publishes were not delivered", v.TotalLost)
 		}
 		if v.TotalStranded > 0 {

@@ -124,7 +124,6 @@ func TestPublisherResendMayArriveTwice(t *testing.T) {
 
 func TestRedeliveryOnResumeIsAllowedAtQoS1Only(t *testing.T) {
 	p, s := completeRun(100)
-	s.Resumes = 1
 	s.Seen[0][10] = seqCount{Fresh: 1, Redelivered: 1}
 	v := judgeOne(1, p, s)
 	wantPass(t, v)
@@ -134,20 +133,27 @@ func TestRedeliveryOnResumeIsAllowedAtQoS1Only(t *testing.T) {
 	wantFail(t, judgeOne(2, p, s), "duplicates")
 }
 
-func TestMoreRedeliveriesThanResumesAreDuplicates(t *testing.T) {
-	p, s := completeRun(100)
-	s.Resumes = 1
-	s.Seen[0][10] = seqCount{Fresh: 1, Redelivered: 2}
-	v := judgeOne(1, p, s)
+func TestSecondRedeliveryOnOneConnectionIsADuplicate(t *testing.T) {
+	pub := &pubLedger{}
+	pub.sent(0)
+	pub.ack(0)
+	s := newSubLedger(func(_ uint16, seq int64) bool { return pub.wrote(seq) })
+	s.connected(true, false)
+	s.record(0, 0, false)
+	s.connected(false, true)
+	s.connected(false, true)
+	s.record(0, 0, true)
+	wantPass(t, judgeOne(1, pub.snapshot(), s.snapshot()))
+	s.record(0, 0, true)
+	v := judgeOne(1, pub.snapshot(), s.snapshot())
 	wantFail(t, v, "1 duplicates")
-	if v.SubReports[0].Redelivered != 1 {
-		t.Fatalf("redelivered %d, want 1", v.SubReports[0].Redelivered)
+	if v.SubReports[0].Redelivered != 1 || v.SubReports[0].Received != 3 {
+		t.Fatalf("report: %+v", v.SubReports[0])
 	}
 }
 
 func TestFirstCopyArrivingAsRedeliveryIsNotADuplicate(t *testing.T) {
 	p, s := completeRun(100)
-	s.Resumes = 1
 	s.Seen[0][10] = seqCount{Redelivered: 1}
 	for _, qos := range []int{1, 2} {
 		v := judgeOne(qos, p, s)
@@ -238,7 +244,7 @@ func TestRefusedSubscriptionFails(t *testing.T) {
 
 func TestReconnectFailsOnlyWhenAsked(t *testing.T) {
 	p, s := completeRun(100)
-	s.Reconnects, s.Resumes = 1, 1
+	s.Reconnects = 1
 	run := runRecord{QoS: 1, Pubs: []pubRecord{p}, Subs: []subRecord{s}}
 	v := judge(run)
 	wantPass(t, v)
@@ -251,7 +257,6 @@ func TestReconnectFailsOnlyWhenAsked(t *testing.T) {
 
 func TestStrandedMessageFailsAndIsNotCalledLost(t *testing.T) {
 	p, s := completeRun(100)
-	s.Resumes = 1
 	s.Seen[0][99] = seqCount{Fresh: 1, AfterProbe: true}
 	v := judgeOne(1, p, s)
 	wantFail(t, v, "only after the subscriber reconnected")
@@ -266,6 +271,9 @@ func TestCutOffDrainIsIncompleteNotLoss(t *testing.T) {
 	run := runRecord{QoS: 1, Pubs: []pubRecord{p}, Subs: []subRecord{s}, Incomplete: "the drain was cut off"}
 	v := judge(run)
 	wantFail(t, v, "incomplete: 10 acknowledged publishes outstanding")
+	if v.TotalLost != 0 || v.TotalOutstanding != 10 || v.SubReports[0].Outstanding != 10 {
+		t.Fatalf("lost %d outstanding %d, want 0 and 10", v.TotalLost, v.TotalOutstanding)
+	}
 	for _, f := range v.Failures {
 		if strings.Contains(f, "not delivered") {
 			t.Fatalf("cut-off drain reported as loss: %v", v.Failures)
@@ -292,6 +300,7 @@ func testDrainer(qos int, n int) (drainer, *subLedger) {
 		subs:       []*subLedger{s},
 		probe:      make(chan struct{}),
 		poll:       time.Millisecond,
+		settle:     10 * time.Millisecond,
 		quiescence: 30 * time.Millisecond,
 		maxWait:    time.Minute,
 	}, s
@@ -313,6 +322,20 @@ func TestDrainEndsWhenEveryAcknowledgedPublishIsDelivered(t *testing.T) {
 	}
 }
 
+func TestCopyBehindTheLastMessageIsStillCounted(t *testing.T) {
+	d, s := testDrainer(1, 3)
+	d.settle = 200 * time.Millisecond
+	for seq := int64(0); seq < 3; seq++ {
+		s.record(0, seq, false)
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		s.record(0, 2, false)
+	}()
+	d.run(context.Background())
+	wantFail(t, judgeOne(1, d.pubs[0], s.snapshot()), "1 duplicates")
+}
+
 func TestDrainDoesNotWaitForAnUnacknowledgedPublish(t *testing.T) {
 	d, s := testDrainer(1, 3)
 	d.pubs[0].Acked[2] = false
@@ -326,8 +349,11 @@ func TestDrainDoesNotWaitForAnUnacknowledgedPublish(t *testing.T) {
 func TestQuietDrainProbesOnceAndMarksWhatArrivesAfter(t *testing.T) {
 	d, s := testDrainer(1, 3)
 	s.record(0, 0, false)
+	s.connected(true, false)
 	go func() {
 		<-d.probe
+		s.record(0, 2, false)
+		s.connected(false, true)
 		s.record(0, 1, true)
 	}()
 	incomplete, aborted := d.run(context.Background())
@@ -335,12 +361,12 @@ func TestQuietDrainProbesOnceAndMarksWhatArrivesAfter(t *testing.T) {
 		t.Fatalf("incomplete %q aborted %q", incomplete, aborted)
 	}
 	rec := s.snapshot()
-	if rec.Seen[0][0].AfterProbe || !rec.Seen[0][1].AfterProbe {
+	if rec.Seen[0][0].AfterProbe || !rec.Seen[0][1].AfterProbe || rec.Seen[0][2].AfterProbe {
 		t.Fatalf("after-probe marks: %+v", rec.Seen[0])
 	}
 	v := judgeOne(1, d.pubs[0], rec)
-	if v.TotalStranded != 1 || v.TotalLost != 1 {
-		t.Fatalf("stranded %d lost %d, want 1 and 1", v.TotalStranded, v.TotalLost)
+	if v.TotalStranded != 1 || v.TotalLost != 0 {
+		t.Fatalf("stranded %d lost %d, want 1 and 0", v.TotalStranded, v.TotalLost)
 	}
 }
 

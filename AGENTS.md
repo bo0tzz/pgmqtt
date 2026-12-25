@@ -204,7 +204,7 @@ A run fails on:
 - at QoS 0, a subscriber that got under 95% of what was published
   (each subscriber, not the sum);
 - nothing published, or under 10% of rate × duration;
-- a subscriber that reconnected, in the in-cluster scripts: they pass
+- a subscriber that lost its connection, in the in-cluster scripts: they pass
   `-fail-on-reconnect`, because they inject no faults. Use
   `--allow-reconnects` when you kill brokers during a run.
 
@@ -213,7 +213,8 @@ outstanding, the rig makes every subscriber reconnect once. What arrives
 then is reported as `stranded`, the rest as `lost`. Both fail the run.
 Stranded means the broker had the message queued and did not send it
 until the client's next event; lost means it is gone. A drain that is
-still receiving after 5 min is reported as `incomplete`.
+still receiving after 5 min is reported as `incomplete`, and what is
+missing then as `outstanding`, not `lost`.
 
 Don't loosen these because a soak went red. A red soak on a healthy
 cluster is a broker finding. Don't go back to comparing counts either:

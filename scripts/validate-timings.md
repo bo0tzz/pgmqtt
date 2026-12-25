@@ -155,7 +155,7 @@ yet, so there is no CI figure.
 | `tier3 cluster teardown` | a few s | kind delete cluster                            |
 
 The soak timings were measured when a passing run still waited 10 s
-for quiescence after the last publish. A QoS 1 run now ends as soon as
+for quiescence after the last publish. A QoS 1 run now ends 2 s after
 every acknowledged publish is delivered, so `soak smoke (qos1)` should
 come in under that figure. What fails a soak is in AGENTS.md ("What
 fails a soak").
