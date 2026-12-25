@@ -390,7 +390,8 @@ next time, uploaded with the job's artifacts when it fails:
 Everything CI and the scripts fetch is pinned, and `renovate.json` is
 what moves the pins: actions by commit SHA, runners by version, images
 by digest, tools by version. Renovate reads workflows, Dockerfiles and
-the chart's `values.yaml` by itself. In `scripts/*.sh` and `.github/ci/`
+the chart's `values.yaml` by itself. In `scripts/*.sh`, `.github/ci/`
+and `internal/db/dbtest/dbtest.go` (the Go suite's Postgres container)
 it finds only two shapes:
 
 - an image written `name:tag@sha256:…`. Without the digest it is not

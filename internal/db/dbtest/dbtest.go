@@ -43,7 +43,7 @@ func SharedContainer(ctx context.Context) (*Shared, error) {
 			return
 		}
 		ctr, err := tcpostgres.Run(ctx,
-			"postgres:18-alpine",
+			"postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5",
 			tcpostgres.WithDatabase("pgmqtt_template"),
 			tcpostgres.WithUsername("pgmqtt"),
 			tcpostgres.WithPassword("pgmqtt"),

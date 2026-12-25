@@ -55,13 +55,6 @@ cd "$ROOT"
 # makes the operator's envtest tests fail without KUBEBUILDER_ASSETS.
 export PGMQTT_TEST_REQUIRE_DB=1
 
-# `go install` deposits binaries in $GOPATH/bin which isn't always on PATH.
-# Without this, govulncheck_phase's auto-install succeeds but the next line
-# can't find the binary it just installed.
-GOBIN="$(go env GOBIN)"
-[ -n "$GOBIN" ] || GOBIN="$(go env GOPATH)/bin"
-case ":$PATH:" in *":$GOBIN:"*) ;; *) export PATH="$GOBIN:$PATH" ;; esac
-
 TIER="${1:-}"
 case "$TIER" in -h|--help) sed -n '2,/^set -e/{/^set -e/!p}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 shift || true
