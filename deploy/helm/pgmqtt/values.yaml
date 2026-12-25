@@ -256,7 +256,7 @@ networkPolicy:
 ## listeners.tcp.enabled=false.
 tests:
   enabled: true
-  image: eclipse-mosquitto:2.0
+  image: eclipse-mosquitto:2.0@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9
   credentialsSecret: smoketest-mqtt-credentials
 
 ## Optional in-cluster MQTT web client. We don't ship a UI we wrote ourselves;
@@ -274,7 +274,7 @@ ui:
     # (amd64 + arm64), ~53 MB, exposes port 80, pure static (no backend).
     # Pinned for reproducibility; bump as new stable tags ship.
     repository: emqx/mqttx-web
-    tag: v1.14.1
+    tag: v1.14.1@sha256:6a88bc240f8c1c1b26fe641dfb1963f5d3c9a5fc32630bb30d4de60f1091347d
     pullPolicy: IfNotPresent
   containerPort: 80
   service:

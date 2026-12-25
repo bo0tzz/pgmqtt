@@ -1,20 +1,60 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigests",
+    "customManagers:githubActionsVersions"
   ],
   "postUpdateOptions": [
     "gomodTidy"
   ],
+  "packageRules": [
+    {
+      "description": "A kind release supports a set of node images, and kubectl follows the node",
+      "matchDepNames": [
+        "kubernetes-sigs/kind",
+        "kindest/node",
+        "kubernetes/kubernetes"
+      ],
+      "groupName": "kind"
+    }
+  ],
   "customManagers": [
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^scripts/fetch-paho\\.sh$/"],
-      "matchStrings": ["PAHO_TESTING_COMMIT=(?<currentDigest>[a-f0-9]{40})"],
+      "managerFilePatterns": [
+        "/^scripts/fetch-paho\\.sh$/"
+      ],
+      "matchStrings": [
+        "PAHO_TESTING_COMMIT=(?<currentDigest>[a-f0-9]{40})"
+      ],
       "currentValueTemplate": "master",
       "depNameTemplate": "paho.mqtt.testing",
       "packageNameTemplate": "https://github.com/eclipse-paho/paho.mqtt.testing",
       "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "description": "Images pinned by digest in scripts and CI manifests",
+      "managerFilePatterns": [
+        "/^scripts/.+\\.sh$/",
+        "/^\\.github/ci/.+$/"
+      ],
+      "matchStrings": [
+        "(?<depName>[a-z0-9][a-z0-9./-]*):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "`# renovate:` comments above `_VERSION=` assignments in scripts",
+      "managerFilePatterns": [
+        "/^scripts/.+\\.sh$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n[A-Z_]+_VERSION=(?<currentValue>\\S+)"
+      ]
     }
   ]
 }

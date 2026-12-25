@@ -149,7 +149,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 
 echo "==> [2/5] build distroless image $IMAGE"
 cat >"$WORK/Dockerfile" <<'EOF'
-FROM gcr.io/distroless/static-debian13:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY soak-bin /soak
 ENTRYPOINT ["/soak"]
 EOF
