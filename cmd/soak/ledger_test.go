@@ -293,7 +293,7 @@ func testDrainer(qos int, n int) (drainer, *subLedger) {
 		probe:      make(chan struct{}),
 		poll:       time.Millisecond,
 		quiescence: 30 * time.Millisecond,
-		maxWait:    200 * time.Millisecond,
+		maxWait:    time.Minute,
 	}, s
 }
 
@@ -302,6 +302,7 @@ func TestDrainEndsWhenEveryAcknowledgedPublishIsDelivered(t *testing.T) {
 	for seq := int64(0); seq < 3; seq++ {
 		s.record(0, seq, false)
 	}
+	d.quiescence = time.Minute
 	start := time.Now()
 	incomplete, aborted := d.run(context.Background())
 	if incomplete != "" || aborted != "" {
@@ -346,6 +347,7 @@ func TestQuietDrainProbesOnceAndMarksWhatArrivesAfter(t *testing.T) {
 func TestDrainIsCutOffWhileMessagesKeepArriving(t *testing.T) {
 	for _, qos := range []int{0, 1} {
 		d, s := testDrainer(qos, 3)
+		d.quiescence, d.maxWait = time.Minute, 100*time.Millisecond
 		stop := make(chan struct{})
 		go func() {
 			for {
