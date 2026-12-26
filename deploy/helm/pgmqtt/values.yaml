@@ -283,7 +283,7 @@ networkPolicy:
 ## listeners.tcp.enabled=false.
 tests:
   enabled: true
-  image: eclipse-mosquitto:2.0
+  image: eclipse-mosquitto:2.0@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9
   credentialsSecret: smoketest-mqtt-credentials
 
 ## Sized for typical homelab / small-cluster shapes (≤ ~1k conns across

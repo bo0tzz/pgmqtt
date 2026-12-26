@@ -13,20 +13,16 @@ permissions:
 jobs:
   vulncheck:
     name: govulncheck (deps)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
       - name: govulncheck
-        # Pinned to @latest deliberately. Unlike build-time tooling where
-        # reproducibility matters, a vulnerability scanner is *more* useful
-        # the newer it is — each release ships a larger known-vuln database
-        # and improved call-graph analysis. Pinning would mean missing
-        # disclosures published after the pinned tag.
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck ./...
+        env:
+          # renovate: datasource=go depName=golang.org/x/vuln
+          GOVULNCHECK_VERSION: v1.11.0
+        run: go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" ./...

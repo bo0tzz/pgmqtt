@@ -417,3 +417,28 @@ next time, uploaded with the job's artifacts when it fails:
   had nothing to wait for was held up too, which points at the runner.
   Read it with the other two: it does not rule out a slow broker or
   Postgres at the same moment.
+
+### A dependency Renovate cannot see is a pin nobody updates
+
+Everything CI and the scripts fetch is pinned, and `renovate.json` is
+what moves the pins: actions by commit SHA, runners by version, images
+by digest, tools by version. Renovate reads workflows, Dockerfiles and
+the chart's `values.yaml` by itself. In `scripts/*.sh`, `.github/ci/`
+and `internal/db/dbtest/dbtest.go` (the Go suite's Postgres container)
+it finds only two shapes:
+
+- an image written `name:tag@sha256:…`. Without the digest it is not
+  matched, and nothing says so;
+- a `FOO_VERSION=` assignment with a `# renovate: datasource=… depName=…`
+  comment on the line above it. In a workflow the same comment goes above
+  a `FOO_VERSION:` key in an `env:` block, not inside a `run:` script.
+
+After adding one, run `npx renovate --platform=local --dry-run=lookup`
+with `LOG_LEVEL=debug` (it reads committed files only) and look for the
+`depName` in the output.
+
+Three things have a pinned version that Renovate does not track:
+`K8S_VERSION` in `scripts/envtest-assets.sh`, `KUBE_VERSION` in
+`scripts/helm-check.sh`, and the Postgres image CNPG picks for the smoke
+cluster, which follows the CNPG version. kustomize comes with the runner
+image.

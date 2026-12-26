@@ -55,13 +55,6 @@ cd "$ROOT"
 # makes the operator's envtest tests fail without KUBEBUILDER_ASSETS.
 export PGMQTT_TEST_REQUIRE_DB=1
 
-# `go install` deposits binaries in $GOPATH/bin which isn't always on PATH.
-# Without this, govulncheck_phase's auto-install succeeds but the next line
-# can't find the binary it just installed.
-GOBIN="$(go env GOBIN)"
-[ -n "$GOBIN" ] || GOBIN="$(go env GOPATH)/bin"
-case ":$PATH:" in *":$GOBIN:"*) ;; *) export PATH="$GOBIN:$PATH" ;; esac
-
 TIER="${1:-}"
 case "$TIER" in -h|--help) sed -n '2,/^set -e/{/^set -e/!p}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 shift || true
@@ -137,19 +130,18 @@ use_envtest() {
 # --vulncheck rather than part of tier1: the scan's result changes as new
 # advisories are published, not as the repo changes, so a red run here
 # usually means "bump a dep or the toolchain", not "your change is wrong".
-# Installs `@latest` on first run (cached in $GOPATH/bin afterwards);
-# pinned to @latest deliberately since a newer scanner has a larger
-# known-vuln database. Local first-run is ~15s; subsequent runs ~5s.
+# The scanner's version is pinned; the vulnerability database it reads is
+# fetched on every run. Local first-run is ~15s; subsequent runs ~5s.
 #
 # For stdlib CVEs the fix is bumping the `toolchain` directive in go.mod to
 # the patch version noted in the output (e.g. go1.26.4 -> go1.26.5). Bumping
 # the `go` directive does nothing here: it sets the minimum language
 # version, and CI's setup-go reads `toolchain` in preference to it.
+# renovate: datasource=go depName=golang.org/x/vuln
+GOVULNCHECK_VERSION=v1.11.0
+
 govulncheck_phase() {
-    if ! command -v govulncheck >/dev/null 2>&1; then
-        go install golang.org/x/vuln/cmd/govulncheck@latest
-    fi
-    govulncheck ./...
+    go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" ./...
 }
 
 # Chart lint + multi-variant render + strict YAML parse via kustomize.
@@ -197,7 +189,7 @@ t2_paho_setup() {
     docker run --rm -d --name "$T2_PG_NAME" \
         -p "127.0.0.1:$T2_PG_PORT:5432" \
         -e POSTGRES_USER=pgmqtt -e POSTGRES_PASSWORD=pgmqtt -e POSTGRES_DB=pgmqtt \
-        postgres:18-alpine \
+        postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5 \
         -c shared_preload_libraries=pg_stat_statements \
         -c log_min_duration_statement=100 \
         -c log_lock_waits=on \
