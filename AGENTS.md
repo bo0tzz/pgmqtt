@@ -140,10 +140,11 @@ takes the leading integer prefix and drops the rest.
 Two fixes:
 
 - `getenvInt` in `internal/config/config.go` uses `strconv.Atoi`, which
-  rejects `1.6777216e+07`. A rejected value does not stop the broker:
-  it logs `config: failed to parse env var as int — using default` and
-  runs with the default. So today this bug class shows up as a limit
-  quietly sitting at its default, with one warning line at startup.
+  rejects `1.6777216e+07`, and a rejected value is fatal: the broker
+  exits at startup with `PGMQTT_MAX_PACKET_SIZE must be an integer, got
+  "1.6777216e+07"`. The chart rolls with `maxUnavailable: 0`, so today
+  this bug class shows up as a rollout that stalls on a new Pod in
+  `CrashLoopBackOff` while the old Pods keep serving.
 - The numeric env values in `templates/deployment.yaml` go through
   `int` before `quote`. (The two port values do not; a port cannot
   reach a million.)
