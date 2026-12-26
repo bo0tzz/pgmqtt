@@ -260,33 +260,6 @@ func (c *Conn) handleConnect(ctx context.Context, pk *packets.Packet) error {
 		}
 	}
 
-	// Clean-start drops any persisted state from a prior session, and
-	// in any case we cancel pending will + session-expiry timers (the
-	// client beat the timer to reconnect). All three writes share one
-	// tx so a partial failure can't leave (e.g.) orphan subscriptions
-	// after a "session is gone" CONNACK or, conversely, the prior
-	// will_fire_at active after a successful clean reconnect.
-	cleanupStart := time.Now()
-	tx, err := c.eng.beginTxTimed(ctx, pgx.TxOptions{})
-	if err != nil {
-		return c.dropConnectOnInfraError("session cleanup", err)
-	}
-	defer tx.Rollback(ctx)
-	if c.cleanStart {
-		if err := deleteSessionState(ctx, tx, c.clientID); err != nil {
-			return c.dropConnectOnInfraError("session cleanup", err)
-		}
-	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE sessions SET will_fire_at=NULL, session_expires_at=NULL WHERE client_id=$1`,
-		c.clientID); err != nil {
-		return c.dropConnectOnInfraError("session cleanup", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return c.dropConnectOnInfraError("session cleanup", err)
-	}
-	c.eng.logSlowStage("connect", "session_cleanup", time.Since(cleanupStart), "client", c.clientID)
-
 	sessionPresent := !c.cleanStart && !newSession
 
 	cack := &packets.Packet{
@@ -579,12 +552,20 @@ func (c *Conn) takeOwnership(ctx context.Context, pk *packets.Packet) (prevBroke
 			return uuid.Nil, uuid.Nil, false, err
 		}
 	}
-	if ended {
-		// [MQTT-4.1.0-2]: the session is over, whether or not a janitor
-		// has swept it yet. Its row is kept and rewritten below: another
-		// CONNECT for this client may be waiting for the row's lock, and
-		// one that waited for a row that was then deleted would see no
-		// row at all, not the one inserted in its place.
+	if ended || c.cleanStart || !existed {
+		// [MQTT-4.1.0-2]: an expired session is over, whether or not a
+		// janitor has swept it yet. Its row is kept and rewritten below:
+		// another CONNECT for this client may be waiting for the row's
+		// lock, and one that waited for a row that was then deleted would
+		// see no row at all, not the one inserted in its place.
+		//
+		// Clean Start is done here too, while the row is locked: once
+		// this transaction commits the row may be another connection's,
+		// and a cleanup that ran then would delete that one's state.
+		//
+		// A new row can have deliveries waiting too: they have no
+		// foreign key to sessions, so some may be left from a session
+		// of this client id that is gone.
 		if err := deleteSessionState(ctx, tx, c.clientID); err != nil {
 			return uuid.Nil, uuid.Nil, false, err
 		}
