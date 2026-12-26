@@ -581,12 +581,18 @@ func (j *Janitor) expireSessions(ctx context.Context) error {
 	// deleted: its will is made due, and the row goes on a later tick,
 	// once the will is out. Deleting it here would lose the will whenever
 	// publishing it had failed or it was scheduled past the expiry.
+	//
+	// The row gets a new generation with it, as in the engine's
+	// deleteSessionState: its state is deleted below and the row stays,
+	// so what a publish queues for the old subscriptions after this must
+	// not reach whoever connects on the row next.
 	if _, err := tx.Exec(ctx, `
-		UPDATE sessions SET will_fire_at = now()
+		UPDATE sessions SET
+		       generation   = nextval('session_generation_seq'),
+		       will_fire_at = LEAST(will_fire_at, now())
 		 WHERE connected = false
 		   AND session_expires_at <= now()
 		   AND will_topic IS NOT NULL
-		   AND (will_fire_at IS NULL OR will_fire_at > now())
 	`); err != nil {
 		return err
 	}
@@ -710,8 +716,15 @@ func (j *Janitor) repairSessions(ctx context.Context) error {
 		`UPDATE sessions SET session_expires_at = now() + expiry_interval * interval '1 second'
 		  WHERE ` + stranded + ` AND session_expires_at IS NULL
 		    AND expiry_interval > 0 AND expiry_interval < 2147483647`,
-		`DELETE FROM sessions
-		  WHERE ` + stranded + ` AND expiry_interval = 0 AND will_topic IS NULL`,
+		// With its deliveries, which do not cascade (0006).
+		`WITH gone AS (
+			DELETE FROM sessions
+			 WHERE ` + stranded + ` AND expiry_interval = 0 AND will_topic IS NULL
+			RETURNING client_id
+		 ), queued AS (
+			DELETE FROM deliveries WHERE client_id IN (SELECT client_id FROM gone)
+		 )
+		 SELECT 1 FROM gone`,
 	} {
 		ct, err := j.pool.Exec(ctx, q)
 		if err != nil {

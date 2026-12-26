@@ -63,6 +63,27 @@ func (c *Conn) handleSubscribe(ctx context.Context, pk *packets.Packet) error {
 	}
 	defer tx.Rollback(ctx)
 
+	// The row is locked until the commit, so that these subscriptions
+	// land wholly before or wholly after a discard of the session's state
+	// (deleteSessionState). One that committed in the middle of a discard
+	// would outlive it, and what was queued for it meanwhile would carry
+	// the generation from before and never be sent.
+	//
+	// The token says which side of a discard this is: after a takeover
+	// the session is another connection's, and so are its subscriptions.
+	var generation int64
+	err = tx.QueryRow(ctx, `
+		SELECT generation FROM sessions
+		 WHERE client_id=$1 AND session_token=$2
+		   FOR SHARE
+	`, c.clientID, c.sessionToken).Scan(&generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c.superseded(errNotOwner)
+	}
+	if err != nil {
+		return err
+	}
+
 	subID := 0
 	if c.protocol == mqttwire.ProtocolMQTT5 && len(pk.Properties.SubscriptionIdentifier) > 0 {
 		// [MQTT-3.8.2.1.2 / Reason Code 0x91]: a SUBSCRIBE Properties may
@@ -190,7 +211,7 @@ func (c *Conn) handleSubscribe(ctx context.Context, pk *packets.Packet) error {
 	}
 
 	for _, d := range dispatches {
-		if err := c.dispatchRetainedForFilter(ctx, d.filter, d.opts); err != nil {
+		if err := c.dispatchRetainedForFilter(ctx, d.filter, d.opts, generation); err != nil {
 			// SUBACK already left the broker; the client cannot distinguish
 			// "no retained existed" from "retained existed but failed to
 			// deliver." Surface the counter so an operator can alert when
@@ -217,7 +238,9 @@ type subscriptionOpts struct {
 // this Conn as a PUBLISH (with retain=1 unless RetainAsPublished overrides it
 // — but only published-not-as-retained logic applies for fresh sends; for
 // retained-on-subscribe we always set retain=1 per [MQTT-3.3.1-8]).
-func (c *Conn) dispatchRetainedForFilter(ctx context.Context, filter string, opts subscriptionOpts) error {
+//
+// generation is the session's when the subscription was stored.
+func (c *Conn) dispatchRetainedForFilter(ctx context.Context, filter string, opts subscriptionOpts, generation int64) error {
 	// [MQTT-3.3.2.3.3]: filter out expired retained rows here, not just at
 	// janitor sweep time. The janitor runs every 5s, so without this
 	// filter a SUBSCRIBE landing during the window between expiry and
@@ -289,7 +312,7 @@ func (c *Conn) dispatchRetainedForFilter(ctx context.Context, filter string, opt
 			// Queued like any other QoS>0 delivery, so that it goes out
 			// under the client's Receive Maximum and is resent if the
 			// connection drops first. The sender picks it up below.
-			if err := c.queueRetained(ctx, r.topic, r.payload, effectiveQoS, r.props); err != nil {
+			if err := c.queueRetained(ctx, r.topic, r.payload, effectiveQoS, r.props, generation); err != nil {
 				return err
 			}
 			queued = true
@@ -313,7 +336,11 @@ func (c *Conn) dispatchRetainedForFilter(ctx context.Context, filter string, opt
 // queueRetained queues one retained message for this client alone: a
 // messages row of its own and a deliveries row marked retained, so the
 // PUBLISH carries RETAIN=1 [MQTT-3.3.1-8].
-func (c *Conn) queueRetained(ctx context.Context, topic string, payload []byte, qos byte, props []byte) error {
+//
+// generation is the one read with the subscription, not the row's now:
+// the replay runs after the SUBSCRIBE has committed, and if the session
+// was discarded since, its replay must not reach the next one.
+func (c *Conn) queueRetained(ctx context.Context, topic string, payload []byte, qos byte, props []byte, generation int64) error {
 	tx, err := c.eng.beginTxTimed(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
@@ -327,9 +354,9 @@ func (c *Conn) queueRetained(ctx context.Context, topic string, payload []byte, 
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO deliveries(client_id, message_id, qos, state, retained)
-		VALUES ($1, $2, $3, 0, true)
-	`, c.clientID, msgID, qos); err != nil {
+		INSERT INTO deliveries(client_id, message_id, qos, state, retained, session_generation)
+		VALUES ($1, $2, $3, 0, true, $4)
+	`, c.clientID, msgID, qos, generation); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
