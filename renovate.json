@@ -18,6 +18,16 @@
         "kubernetes/kubernetes"
       ],
       "groupName": "kind"
+    },
+    {
+      "description": "The chart leaves image.tag empty so the image follows appVersion",
+      "matchManagers": [
+        "helm-values"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/bo0tzz/pgmqtt"
+      ],
+      "enabled": false
     }
   ],
   "customManagers": [
