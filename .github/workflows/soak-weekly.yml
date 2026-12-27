@@ -42,8 +42,8 @@ jobs:
       - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
         with:
           install_only: true
-          version: v0.31.0
-          kubectl_version: v1.35.0
+          version: v0.33.0
+          kubectl_version: v1.38.0
 
       - name: clone paho.mqtt.testing
         run: scripts/fetch-paho.sh /tmp/paho
@@ -86,9 +86,9 @@ jobs:
       - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
         with:
           cluster_name: pgmqtt-soak
-          version: v0.31.0
-          node_image: kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
-          kubectl_version: v1.35.0
+          version: v0.33.0
+          node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          kubectl_version: v1.38.0
           # Single-node is fine: we test cross-pod fanout via 3 broker
           # replicas, all on this one node.
           wait: 60s
