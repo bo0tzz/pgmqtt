@@ -189,7 +189,7 @@ t2_paho_setup() {
     docker run --rm -d --name "$T2_PG_NAME" \
         -p "127.0.0.1:$T2_PG_PORT:5432" \
         -e POSTGRES_USER=pgmqtt -e POSTGRES_PASSWORD=pgmqtt -e POSTGRES_DB=pgmqtt \
-        postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5 \
+        postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8 \
         -c shared_preload_libraries=pg_stat_statements \
         -c log_min_duration_statement=100 \
         -c log_lock_waits=on \
